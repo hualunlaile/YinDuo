@@ -13,7 +13,7 @@ concurrency:
 jobs:
   build-and-package:
     name: Test, Build iOS Release & Package IPA
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 30
 
     steps:
@@ -22,7 +22,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Select latest Xcode (Swift 6.1+)
+      - name: Select latest Xcode (Xcode 27 / iOS 27 SDK)
         run: |
           LATEST=$(ls -d /Applications/Xcode_*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1)
           if [ -n "$LATEST" ]; then
@@ -30,6 +30,7 @@ jobs:
           fi
           xcodebuild -version
           swift --version
+          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Install XcodeGen
         run: |
@@ -86,6 +87,7 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
             COMPILER_INDEX_STORE_ENABLE=NO \
+            SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) YD_IOS27_FOLD' \
             build
 
       - name: Package Unsigned IPA

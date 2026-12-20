@@ -454,11 +454,16 @@ struct MusicDock: View {
         .contentShape(Rectangle())
     }
 
+    /// 当前是否有二级子页可右滑返回
+    private var canSwipeBack: Bool {
+        commentsPage || songMenu.queueOpen || paletteOpen || !explore.stack.isEmpty || explore.section != nil
+    }
+
     /// 整行下拉 / 列表到顶再拉 / 外观页右滑返回，全部走一个 UIKit 拖动识别器（见 PanelGestures.swift）。
     private var gestureProbe: some View {
         PanelGestureProbe(
             // 设置页也开右滑返回：手指落在滑块（UISlider）上时识别器自己放弃，见 PanelGestures.touchesSlider
-            enabled: expanded && !queueEditing, backEnabled: commentsPage || songMenu.queueOpen || paletteOpen || !explore.stack.isEmpty || explore.section != nil, topExtra: 16,
+            enabled: expanded && !queueEditing, backEnabled: canSwipeBack, topExtra: 16,
             onPull: { drag = PanelGestureRules.follow($0) },
             onPullEnd: { projected in
                 if restH - projected > (collapsedH + expandedH) / 2 { set(panel: true) } else { collapse() }
@@ -1008,22 +1013,6 @@ enum RollerLongPress {
     static func outcome(held: Double, translation: CGSize) -> Outcome {
         guard stillHolding(translation) else { return .page }
         return held >= duration ? .menu : .toggle
-    }
-}
-
-/// 进度条下面的时间：已播 / 总长。每秒刷一次，只重画这几个字
-private struct DockClock: View {
-    @ObservedObject var player: SongPlayer
-    @State private var tick = 0
-    var body: some View {
-        let _ = tick
-        Text(Scrubber.clock(player.currentTime) + " / " + Scrubber.clock(player.duration))
-            .font(.system(size: 12).monospacedDigit())
-            .foregroundStyle(.white.opacity(0.65))
-            .lineLimit(1)
-            .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
-                if player.animating { tick &+= 1 }
-            }
     }
 }
 

@@ -121,24 +121,21 @@ done
 need $B/YDAggSource.swift 'invalidateAll()'                # 探测表随平台变化清空
 need Cores/YinDuo/Aggregate/AggSourceSheet.swift 'func dropUnlit'   # 手动固定 / 正在用的平台作废
 need App/Song.swift 'pruneQueueAfterLogout()'
-need App/Song.swift 'YDAggPlayability.pruneQueue('
+need Cores/YinDuo/YinDuoCore.swift 'YDAggPlayability.pruneQueue('
 need Cores/YinDuo/Aggregate/AggMinePage.swift 'signOutAndPurge(p)'
-need Cores/YinDuo/PanelTabs.swift 'signOutAndPurge("qishui")'
-need Cores/YinDuo/PanelTabs.swift 'signOutAndPurge(p.rawValue)'
 need $B/YDListeningMode.swift 'dropSceneCache()'          # 听歌模式 UserDefaults 缓存
 need $B/YDListeningMode.swift 'YDAggCore.shared.isActive("qishui")'
 need $B/YDAggLogout.swift 'case localOnly(String)'         # 离线文件标「来源已退出」
 need Cores/YinDuo/YinDuoPanel.swift 'isLocalOnly'
-# App 侧直连各家接口的地方都过闸门
-need App/Song.swift 'guard !hasQueue, YDAggCore.shared.isActive("qishui")'
-need App/Song.swift 'cursor.hasMore, YDAggCore.shared.isActive("qishui")'
-need App/Song.swift 'guard YDAggCore.shared.isActive("qishui") else { notice('
-need App/Song.swift 'song.provider == "qishui", YDAggCore.shared.isActive("qishui")'
-need Cores/YinDuo/YinDuoCapsule.swift 'YDAggCore.shared.isActive(song.provider)'
+# App / 核心侧直连各家接口的地方都过闸门
+need App/Song.swift 'guard !hasQueue, core.canFeed'
+need App/Song.swift 'guard let cursor = feed, cursor.hasMore, core.canFeed'
+need App/Song.swift 'guard core.canFeed else { notice('
+need Cores/YinDuo/YinDuoCore.swift 'var canFeed: Bool { agg.isActive("qishui") }'
+need Cores/YinDuo/YinDuoCore.swift 'song.provider == "qishui" && agg.isActive("qishui")'
 need Cores/YinDuo/QishuiSource.swift 'YDAggCore.shared.isActive($0)'
 need Cores/YinDuo/PlatformSources.swift 'YDAggCore.shared.isActive(song.provider)'
 need Cores/YinDuo/Aggregate/AggListeningMode.swift 'core.isActive("qishui")'
-[ "$(grep -c 'YDAggCore.shared.isActive' Cores/YinDuo/PanelTabs.swift)" -ge 7 ] || { echo "✗ PanelTabs 旧版各页拉数据没全过闸门"; fail=1; }
 if grep -nE 'YDPlatforms\.shared\.isLoggedIn|let qishuiOn = YDQishui\.shared\.isLoggedIn' Cores/YinDuo/PanelTabs.swift Cores/YinDuo/QishuiSource.swift; then
   echo "✗ 还有按登录态（不看开关）直接拉数据的地方"; fail=1; fi
 # 真实退出入口不准绕开 signOutAndPurge

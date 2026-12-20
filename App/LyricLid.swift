@@ -389,7 +389,9 @@ struct LyricLid: View {
             .path(in: geo.rect)
         // 封面流：只显示当前这一句（滚动模板会带出前后句，这里固定用逐字那套）
         let template = LyricTemplates.find(flowStage ? "karaoke" : templateID)
-        let hideLyric = flowStage && ((flowMode.browsing && !(FoldFlowLayout.mirror && FoldFlowLayout.stage)) || (forceFlow && !FoldFlowLayout.stage && FoldFlowLayout.mirror))
+        let hideLyric = LyricLidRules.hideLyric(flowStage: flowStage, browsing: flowMode.browsing,
+                                                forceFlow: forceFlow, mirror: FoldFlowLayout.mirror,
+                                                stage: FoldFlowLayout.stage)
         // 封面流翻到背面看信息时，歌词让一让
         let flowBack = foldH != nil && foldCover == .flow && Int(flowTurns) % 2 == 1
         ZStack(alignment: .topLeading) {
@@ -1035,21 +1037,6 @@ struct InkText: View {
         let base = Text(text).font(font)
         base.foregroundStyle(ink.map { Color($0.main) } ?? .white).lineLimit(2)
             .legibleHalo(base, size: size)
-    }
-}
-
-/// 收起时的小封面
-struct LidCover: View {
-    let url: URL?
-    var body: some View {
-        Group {
-            if let url, let img = UIImage(contentsOfFile: url.path) {
-                Image(uiImage: img).resizable().scaledToFill()
-            } else { Color.white.opacity(0.12) }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
     }
 }
 

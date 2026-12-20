@@ -68,6 +68,15 @@ enum CacheLimit {
     }
 
     private static var running = false
+    private static var monitoring = false
+
+    /// 精确判断路径是否位于 dir 目录内（消除 /var vs /private/var 软链差异以及 WarmCache2 前缀误判）。
+    nonisolated static func isInside(_ url: URL, directory dir: URL) -> Bool {
+        let target = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let root = dir.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        return target == root || target.hasPrefix(prefix)
+    }
 
     /// 超上限：先删最久没动过的散文件（封面 / 歌词 / 临时文件 / 开头缓存），还超就清核心的秒开缓存。
     @MainActor static func enforce() async {
@@ -79,9 +88,9 @@ enum CacheLimit {
         let left = await Task.detached(priority: .utility) { () -> Int64 in
             var need = used - limit
             let now = Date()
-            let warm = cachesDir.appendingPathComponent("WarmCache").path
+            let warmDir = cachesDir.appendingPathComponent("WarmCache", isDirectory: true)
             let all = (files(in: cachesDir) + files(in: tmpDir))
-                .filter { !$0.url.path.hasPrefix(warm) && now.timeIntervalSince($0.date) > busyWindow }
+                .filter { !isInside($0.url, directory: warmDir) && now.timeIntervalSince($0.date) > busyWindow }
                 .sorted { $0.date < $1.date }
             for f in all where need > 0 {
                 if (try? FileManager.default.removeItem(at: f.url)) != nil { need -= f.bytes }
@@ -92,8 +101,10 @@ enum CacheLimit {
         CoreSlots.diag("缓存上限 \(limit >> 20)MB：清前 \(used >> 20)MB，散文件清完还超 \(max(0, left) >> 20)MB")
     }
 
-    /// 启动后 15 秒查一次，之后每 5 分钟查一次
+    /// 启动后 15 秒查一次，之后每 5 分钟查一次（单例守卫：多次 onAppear 不重复开循环）
     @MainActor static func startMonitoring() {
+        guard !monitoring else { return }
+        monitoring = true
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 15_000_000_000)
             while !Task.isCancelled {

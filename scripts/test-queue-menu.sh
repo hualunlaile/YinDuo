@@ -11,7 +11,7 @@ import sys
 s = Path('App/MusicDock.swift').read_text()
 start = s.find('\nenum RollerLongPress')
 assert start >= 0, '缺少 RollerLongPress'
-body = s[start:]
+body = s[start:s.index('\n}\n', start) + 3]
 tests = '''
 var n = 0
 func check(_ ok: Bool, _ msg: String) { precondition(ok, msg); n += 1 }

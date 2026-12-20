@@ -21,12 +21,12 @@ a = core.find('struct PlatformLyricText')
 assert a >= 0, '缺少 PlatformLyricText'
 b = core.index('\n}\n', a) + 3
 # 接线：非汽水的 load 和 local 都必须走统一歌词，并把翻译交给 NowSong
-for need in ['async let lyric = platformLyricBundle(for: song)',
-             'platformLyricBundle(for: song, deadline: 2)',
+for need in ['Task { await platformLyricBundle(for: song) }',
+             'platformLyricBundle(for: song, deadline: 8)',
              'await YDLyrics.load(song, deadline: deadline)',
-             'translation: l.translation']:
+             'translation: l?.translation ?? ""']:
     assert need in src, '缺少接线：' + need
-assert src.count('translation: l.translation') >= 2, 'load / local 两条路都要带翻译'
+assert src.count('translation: l?.translation ?? ""') >= 2, 'load / local 两条路都要带翻译'
 Path(sys.argv[1]).write_text('import Foundation\n' + song[start:end] + core[a:b] + r'''
 var passed = 0
 func check(_ ok: Bool, _ msg: String) { precondition(ok, msg); passed += 1 }

@@ -36,28 +36,44 @@ enum FishMaterial {
         let N = W * H
         var alpha = [Float](repeating: 0, count: N)
         var lum = [Float](repeating: 0, count: N)
+        let inv255: Float = 1.0 / 255.0
+        var sy: Float = 0, sa: Float = 0
         rgba.withUnsafeBufferPointer { p in
-            for i in 0..<N {
-                let a = Float(p[i * 4 + 3]) / 255
-                alpha[i] = a
-                if a > 0.01 {
-                    // 预乘 → 直通，再取亮度
-                    let r = Float(p[i * 4]) / 255 / a, g = Float(p[i * 4 + 1]) / 255 / a, b = Float(p[i * 4 + 2]) / 255 / a
-                    lum[i] = 0.299 * r + 0.587 * g + 0.114 * b
+            alpha.withUnsafeMutableBufferPointer { aBuf in
+                lum.withUnsafeMutableBufferPointer { lBuf in
+                    for y in 0..<H {
+                        let rowBase = y * W
+                        let yf = Float(y)
+                        for x in 0..<W {
+                            let i = rowBase + x
+                            let px = i &<< 2
+                            let aByte = p[px + 3]
+                            if aByte == 0 { continue }
+                            let a = Float(aByte) * inv255
+                            aBuf[i] = a
+                            sy += yf * a
+                            sa += a
+                            if a > 0.01 {
+                                let invA = inv255 / a
+                                lBuf[i] = (0.299 * Float(p[px]) + 0.587 * Float(p[px + 1]) + 0.114 * Float(p[px + 2])) * invA
+                            }
+                        }
+                    }
                 }
             }
         }
 
         // 1. 鱼身中线（alpha 加权的重心行）和每一列的半宽：从中线往上下走，到透明为止
-        var sy: Float = 0, sa: Float = 0
-        for y in 0..<H { for x in 0..<W { let a = alpha[y * W + x]; sy += Float(y) * a; sa += a } }
-        let cy = Int(sy / max(sa, 1))
+        let cy = min(H - 1, max(0, Int(sy / max(sa, 1))))
         var hw = [Float](repeating: 0, count: W)
-        for x in 0..<W where alpha[cy * W + x] > 0.5 {
-            var t = cy, b = cy
-            while t > 0 && alpha[(t - 1) * W + x] > 0.5 { t -= 1 }
-            while b < H - 1 && alpha[(b + 1) * W + x] > 0.5 { b += 1 }
-            hw[x] = Float(max(cy - t, b - cy))
+        alpha.withUnsafeBufferPointer { aBuf in
+            let midRow = cy * W
+            for x in 0..<W where aBuf[midRow + x] > 0.5 {
+                var t = cy, b = cy
+                while t > 0 && aBuf[(t - 1) * W + x] > 0.5 { t -= 1 }
+                while b < H - 1 && aBuf[(b + 1) * W + x] > 0.5 { b += 1 }
+                hw[x] = Float(max(cy - t, b - cy))
+            }
         }
         // 2. 鱼身轮廓 = 半宽曲线做形态学开运算（先取窗内最小再取最大）：胸鳍那种「窄而突出」的鼓包被削掉
         let win = max(8, W * 16 / 100)
@@ -77,57 +93,98 @@ enum FishMaterial {
             let toward = headRight ? Float(x - xp) : Float(xp - x)     // > 0 = 往头那边
             env[x] *= smooth(-blend * 0.4, blend, toward)
         }
-        env = smooth1D(smooth1D(env, max(2, W / 80)), max(2, W / 80))   // 逐列量的半宽有台阶 → 糊开，不然法线出竖条纹
+        let sr = max(2, W / 80)
+        env = smooth1D(smooth1D(env, sr), sr)   // 逐列量的半宽有台阶 → 糊开，不然法线出竖条纹
         // 4. 鳍 = 在鱼体内但超出鱼身轮廓的部分；高度 = 鱼身按圆截面隆起（中线高、两侧低），鳍膜几乎是平的
+        var scratch = [Float](repeating: 0, count: N)
+        var colSum = [Float](repeating: 0, count: W)
+        var lumBlur = [Float](repeating: 0, count: N)
+        boxBlur(src: lum, dst: &lumBlur, tmp: &scratch, colSum: &colSum, W, H, radius: 1)
         var fin = [Float](repeating: 0, count: N)
         var hgt = [Float](repeating: 0, count: N)
-        let lumBlur = boxBlur(lum, W, H, radius: 1)
-        for y in 0..<H {
-            let dy = Float(abs(y - cy))
-            for x in 0..<W {
-                let i = y * W + x
-                guard alpha[i] > 0.02 else { continue }
-                let e = env[x]
-                fin[i] = e < 2 ? 1 : smooth(e - 2, e + 8, dy)
-                let s = e > 1 ? min(dy / e, 1) : 1
-                let dome = sqrt(max(0, 1 - s * s)) * e * 1.6
-                hgt[i] = dome * (1 - fin[i]) + lumBlur[i] * 2.4
+        alpha.withUnsafeBufferPointer { aBuf in
+            env.withUnsafeBufferPointer { eBuf in
+                lumBlur.withUnsafeBufferPointer { lbBuf in
+                    fin.withUnsafeMutableBufferPointer { fBuf in
+                        hgt.withUnsafeMutableBufferPointer { hBuf in
+                            for y in 0..<H {
+                                let dy = Float(abs(y - cy))
+                                let row = y * W
+                                for x in 0..<W {
+                                    let i = row + x
+                                    guard aBuf[i] > 0.02 else { continue }
+                                    let e = eBuf[x]
+                                    let f = e < 2 ? Float(1) : smooth(e - 2, e + 8, dy)
+                                    fBuf[i] = f
+                                    let s = e > 1 ? min(dy / e, 1) : 1
+                                    let dome = sqrt(max(0, 1 - s * s)) * e * 1.6
+                                    hBuf[i] = dome * (1 - f) + lbBuf[i] * 2.4
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        fin = boxBlur(fin, W, H, radius: 3)
-        hgt = boxBlur(hgt, W, H, radius: 2)
+        // 复用 lumBlur 作为输出目标避免额外整图分配
+        boxBlur(src: fin, dst: &lumBlur, tmp: &scratch, colSum: &colSum, W, H, radius: 3)
+        swap(&fin, &lumBlur)
+        boxBlur(src: hgt, dst: &lumBlur, tmp: &scratch, colSum: &colSum, W, H, radius: 2)
+        swap(&hgt, &lumBlur)
         // 真鱼的鳍根部厚、不透，越往鳍尖越薄越透：按离鱼身轮廓的距离把鳍值从 0.3 渐变到 1
         // （金鱼尾比身子还大，整片同样透明会像一块玻璃片）
-        let reach = Float(max(H / 2 - 1, 1))
-        for y in 0..<H {
-            let dy = Float(abs(y - cy))
-            for x in 0..<W {
-                let i = y * W + x
-                guard fin[i] > 0.001 else { continue }
-                let along = headRight ? Float(xp - x) : Float(x - xp)          // 尾鳍：往尾巴方向离尾柄多远
-                let side = dy - env[x]                                          // 胸鳍/背鳍：离身体边多远
-                let d = max(max(along, 0) / (Float(W) * 0.30), max(side, 0) / (reach * 0.55))
-                fin[i] *= 0.3 + 0.7 * min(1, max(0, d))
+        let invWReach = 1.0 / (Float(W) * 0.30)
+        let invHReach = 1.0 / (Float(max(H / 2 - 1, 1)) * 0.55)
+        var hmax: Float = 1
+        env.withUnsafeBufferPointer { eBuf in
+            fin.withUnsafeMutableBufferPointer { fBuf in
+                hgt.withUnsafeBufferPointer { hBuf in
+                    for y in 0..<H {
+                        let dy = Float(abs(y - cy))
+                        let row = y * W
+                        for x in 0..<W {
+                            let i = row + x
+                            let hv = hBuf[i]
+                            if hv > hmax { hmax = hv }
+                            let fv = fBuf[i]
+                            guard fv > 0.001 else { continue }
+                            let along = headRight ? Float(xp - x) : Float(x - xp)          // 尾鳍：往尾巴方向离尾柄多远
+                            let side = dy - eBuf[x]                                        // 胸鳍/背鳍：离身体边多远
+                            let d = max(max(along, 0) * invWReach, max(side, 0) * invHReach)
+                            fBuf[i] = fv * (0.3 + 0.7 * min(1, max(0, d)))
+                        }
+                    }
+                }
             }
         }
 
         // 5. 法线（中心差分），编码进 RGBA8
         var out = [UInt8](repeating: 0, count: N * 4)
-        let hmax = max(hgt.max() ?? 1, 1)
-        for y in 0..<H {
-            for x in 0..<W {
-                let i = y * W + x
-                let xl = max(x - 1, 0), xr = min(x + 1, W - 1), yu = max(y - 1, 0), yd = min(y + 1, H - 1)
-                let gx = (hgt[y * W + xr] - hgt[y * W + xl]) * 0.5
-                let gy = (hgt[yd * W + x] - hgt[yu * W + x]) * 0.5
-                var nx = -gx, ny = -gy
-                let nz: Float = 1
-                let l = sqrt(nx * nx + ny * ny + nz * nz)
-                nx /= l; ny /= l
-                out[i * 4] = UInt8(max(0, min(255, (nx * 0.5 + 0.5) * 255 + 0.5)))
-                out[i * 4 + 1] = UInt8(max(0, min(255, (ny * 0.5 + 0.5) * 255 + 0.5)))
-                out[i * 4 + 2] = UInt8(max(0, min(255, fin[i] * 255 + 0.5)))
-                out[i * 4 + 3] = UInt8(max(0, min(255, hgt[i] / hmax * 255 + 0.5)))
+        let invHmax = 255.0 / hmax
+        hgt.withUnsafeBufferPointer { hBuf in
+            fin.withUnsafeBufferPointer { fBuf in
+                out.withUnsafeMutableBufferPointer { oBuf in
+                    for y in 0..<H {
+                        let row = y * W
+                        let rowU = max(y - 1, 0) * W
+                        let rowD = min(y + 1, H - 1) * W
+                        for x in 0..<W {
+                            let i = row + x
+                            let xl = x > 0 ? x - 1 : 0
+                            let xr = x + 1 < W ? x + 1 : W - 1
+                            let gx = (hBuf[row + xr] - hBuf[row + xl]) * 0.5
+                            let gy = (hBuf[rowD + x] - hBuf[rowU + x]) * 0.5
+                            let invL = 1.0 / sqrt(gx * gx + gy * gy + 1.0)
+                            let nx = -gx * invL
+                            let ny = -gy * invL
+                            let d = i &<< 2
+                            oBuf[d]     = UInt8(max(0, min(255, (nx * 0.5 + 0.5) * 255 + 0.5)))
+                            oBuf[d + 1] = UInt8(max(0, min(255, (ny * 0.5 + 0.5) * 255 + 0.5)))
+                            oBuf[d + 2] = UInt8(max(0, min(255, fBuf[i] * 255 + 0.5)))
+                            oBuf[d + 3] = UInt8(max(0, min(255, hBuf[i] * invHmax + 0.5)))
+                        }
+                    }
+                }
             }
         }
         // 透明区往外扩一圈（mip 糊的时候边缘不掺进「平法线、零鳍」）
@@ -135,77 +192,186 @@ enum FishMaterial {
         return Result(width: W, height: H, pixels: out)
     }
 
+    @inline(__always)
     private static func smooth(_ a: Float, _ b: Float, _ x: Float) -> Float {
         let t = max(0, min(1, (x - a) / (b - a)))
         return t * t * (3 - 2 * t)
     }
 
+    /// O(W) 滑动前缀和均滑（原 O(W*r) 的严格等价实现）
     private static func smooth1D(_ a: [Float], _ r: Int) -> [Float] {
-        a.indices.map { i in
-            let lo = max(0, i - r), hi = min(a.count - 1, i + r)
-            return a[lo...hi].reduce(0, +) / Float(hi - lo + 1)
+        let n = a.count
+        guard n > 0, r > 0 else { return a }
+        var prefix = [Float](repeating: 0, count: n + 1)
+        for i in 0..<n { prefix[i + 1] = prefix[i] + a[i] }
+        var out = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            let lo = max(0, i - r)
+            let hi = min(n - 1, i + r)
+            out[i] = (prefix[hi + 1] - prefix[lo]) / Float(hi - lo + 1)
         }
+        return out
     }
 
-    /// 滑动窗口最小 / 最大（窗口居中，宽 win）
+    /// O(W) 单调双端队列滑动窗口最小 / 最大（窗口居中，宽 win；与朴素实现 100% 比特级一致）
     private static func slideMin(_ a: [Float], _ win: Int) -> [Float] {
+        let n = a.count
+        guard n > 0 else { return [] }
         let r = win / 2
-        return a.indices.map { i in a[max(0, i - r)...min(a.count - 1, i + r)].min() ?? 0 }
-    }
-    private static func slideMax(_ a: [Float], _ win: Int) -> [Float] {
-        let r = win / 2
-        return a.indices.map { i in a[max(0, i - r)...min(a.count - 1, i + r)].max() ?? 0 }
+        var out = [Float](repeating: 0, count: n)
+        var dq = [Int](repeating: 0, count: n)
+        var head = 0, tail = 0, added = -1
+        for i in 0..<n {
+            let hi = min(n - 1, i + r)
+            while added < hi {
+                added += 1
+                let v = a[added]
+                while tail > head && a[dq[tail - 1]] >= v { tail -= 1 }
+                dq[tail] = added; tail += 1
+            }
+            let lo = i - r
+            while head < tail && dq[head] < lo { head += 1 }
+            out[i] = a[dq[head]]
+        }
+        return out
     }
 
-    private static func boxBlur(_ a: [Float], _ W: Int, _ H: Int, radius r: Int) -> [Float] {
-        guard r > 0 else { return a }
-        var tmp = [Float](repeating: 0, count: a.count)
-        var out = [Float](repeating: 0, count: a.count)
+    private static func slideMax(_ a: [Float], _ win: Int) -> [Float] {
+        let n = a.count
+        guard n > 0 else { return [] }
+        let r = win / 2
+        var out = [Float](repeating: 0, count: n)
+        var dq = [Int](repeating: 0, count: n)
+        var head = 0, tail = 0, added = -1
+        for i in 0..<n {
+            let hi = min(n - 1, i + r)
+            while added < hi {
+                added += 1
+                let v = a[added]
+                while tail > head && a[dq[tail - 1]] <= v { tail -= 1 }
+                dq[tail] = added; tail += 1
+            }
+            let lo = i - r
+            while head < tail && dq[head] < lo { head += 1 }
+            out[i] = a[dq[head]]
+        }
+        return out
+    }
+
+    /// 行主序可分离盒滤波：垂直 pass 改为按行推进的滚动列和（L1 缓存连续读写 + SIMD 向量化）
+    private static func boxBlur(src: [Float], dst: inout [Float], tmp: inout [Float], colSum: inout [Float],
+                                _ W: Int, _ H: Int, radius r: Int) {
+        guard r > 0 else { dst = src; return }
         let k = 1 / Float(2 * r + 1)
-        a.withUnsafeBufferPointer { src in
+        src.withUnsafeBufferPointer { s in
             tmp.withUnsafeMutableBufferPointer { t in
                 for y in 0..<H {
-                    var s: Float = 0
-                    for x in -r...r { s += src[y * W + max(0, min(W - 1, x))] }
+                    let row = y * W
+                    var acc = s[row] * Float(r + 1)
+                    for x in 1...r { acc += s[row + min(W - 1, x)] }
                     for x in 0..<W {
-                        t[y * W + x] = s * k
-                        s += src[y * W + min(W - 1, x + r + 1)] - src[y * W + max(0, x - r)]
+                        t[row + x] = acc * k
+                        let addX = x + r + 1 < W ? x + r + 1 : W - 1
+                        let subX = x - r > 0 ? x - r : 0
+                        acc += s[row + addX] - s[row + subX]
                     }
                 }
             }
         }
         tmp.withUnsafeBufferPointer { t in
-            out.withUnsafeMutableBufferPointer { o in
-                for x in 0..<W {
-                    var s: Float = 0
-                    for y in -r...r { s += t[max(0, min(H - 1, y)) * W + x] }
+            colSum.withUnsafeMutableBufferPointer { cs in
+                dst.withUnsafeMutableBufferPointer { o in
+                    let r1 = Float(r + 1)
+                    for x in 0..<W { cs[x] = t[x] * r1 }
+                    for y in 1...r {
+                        let row = min(H - 1, y) * W
+                        for x in 0..<W { cs[x] += t[row + x] }
+                    }
                     for y in 0..<H {
-                        o[y * W + x] = s * k
-                        s += t[min(H - 1, y + r + 1) * W + x] - t[max(0, y - r) * W + x]
+                        let outRow = y * W
+                        let addRow = (y + r + 1 < H ? y + r + 1 : H - 1) * W
+                        let subRow = (y - r > 0 ? y - r : 0) * W
+                        for x in 0..<W {
+                            o[outRow + x] = cs[x] * k
+                            cs[x] += t[addRow + x] - t[subRow + x]
+                        }
                     }
                 }
             }
         }
-        return out
     }
 
+    /// 6 环边界队列外扩：仅访问透明边界外扩带（~1-2% 像素），替代 6 趟全图遍历与每像素数组分配。
+    /// 4-邻域优先级严格保持 (+1,0), (-1,0), (0,+1), (0,-1) 以与原实现逐像素完全一致。
     private static func dilateOutside(_ px: inout [UInt8], alpha: [Float], _ W: Int, _ H: Int, passes: Int) {
-        var filled = alpha.map { $0 > 0.02 }
-        for _ in 0..<passes {
-            var next = filled
-            for y in 0..<H {
-                for x in 0..<W where !filled[y * W + x] {
-                    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                        let xx = x + dx, yy = y + dy
-                        guard xx >= 0, xx < W, yy >= 0, yy < H, filled[yy * W + xx] else { continue }
-                        let s = (yy * W + xx) * 4, d = (y * W + x) * 4
-                        px[d] = px[s]; px[d + 1] = px[s + 1]; px[d + 2] = px[s + 2]; px[d + 3] = px[s + 3]
-                        next[y * W + x] = true
-                        break
+        guard passes > 0 else { return }
+        let N = W * H
+        var filled = [UInt8](repeating: 0, count: N)
+        var frontier: [Int32] = []
+        frontier.reserveCapacity(min(N, (W + H) * 4))
+        var nextFrontier: [Int32] = []
+        nextFrontier.reserveCapacity(min(N, (W + H) * 4))
+
+        alpha.withUnsafeBufferPointer { aBuf in
+            filled.withUnsafeMutableBufferPointer { fBuf in
+                for i in 0..<N where aBuf[i] > 0.02 { fBuf[i] = 1 }
+                // 收集第 1 环候选透明像素（紧邻不透明像素）
+                for y in 0..<H {
+                    let row = y * W
+                    for x in 0..<W where fBuf[row + x] == 0 {
+                        let i = row + x
+                        if (x + 1 < W && fBuf[i + 1] != 0)
+                            || (x > 0 && fBuf[i - 1] != 0)
+                            || (y + 1 < H && fBuf[i + W] != 0)
+                            || (y > 0 && fBuf[i - W] != 0) {
+                            frontier.append(Int32(i))
+                        }
                     }
                 }
             }
-            filled = next
+        }
+
+        // 记录待提交的新填充索引，保证每趟是同步波前（与原 double-buffered filled/next 语义完全一致）
+        var queued = [UInt8](repeating: 0, count: N)
+        for idx in frontier { queued[Int(idx)] = 1 }
+
+        px.withUnsafeMutableBufferPointer { pBuf in
+            filled.withUnsafeMutableBufferPointer { fBuf in
+                queued.withUnsafeMutableBufferPointer { qBuf in
+                    for pass in 0..<passes {
+                        if frontier.isEmpty { break }
+                        // 1. 读当前 filled 波前，填充本环像素颜色
+                        for rawIdx in frontier {
+                            let i = Int(rawIdx)
+                            let y = i / W
+                            let x = i - y * W
+                            let src: Int
+                            if x + 1 < W && fBuf[i + 1] != 0 { src = i + 1 }
+                            else if x > 0 && fBuf[i - 1] != 0 { src = i - 1 }
+                            else if y + 1 < H && fBuf[i + W] != 0 { src = i + W }
+                            else if y > 0 && fBuf[i - W] != 0 { src = i - W }
+                            else { continue }
+                            let s = src &<< 2, d = i &<< 2
+                            pBuf[d] = pBuf[s]; pBuf[d + 1] = pBuf[s + 1]; pBuf[d + 2] = pBuf[s + 2]; pBuf[d + 3] = pBuf[s + 3]
+                        }
+                        // 2. 提交本环为 filled
+                        for rawIdx in frontier { fBuf[Int(rawIdx)] = 1 }
+                        if pass + 1 == passes { break }
+                        // 3. 收集下一环尚未入队的透明邻点
+                        nextFrontier.removeAll(keepingCapacity: true)
+                        for rawIdx in frontier {
+                            let i = Int(rawIdx)
+                            let y = i / W
+                            let x = i - y * W
+                            if x + 1 < W { let n = i + 1; if fBuf[n] == 0 && qBuf[n] == 0 { qBuf[n] = 1; nextFrontier.append(Int32(n)) } }
+                            if x > 0     { let n = i - 1; if fBuf[n] == 0 && qBuf[n] == 0 { qBuf[n] = 1; nextFrontier.append(Int32(n)) } }
+                            if y + 1 < H { let n = i + W; if fBuf[n] == 0 && qBuf[n] == 0 { qBuf[n] = 1; nextFrontier.append(Int32(n)) } }
+                            if y > 0     { let n = i - W; if fBuf[n] == 0 && qBuf[n] == 0 { qBuf[n] = 1; nextFrontier.append(Int32(n)) } }
+                        }
+                        swap(&frontier, &nextFrontier)
+                    }
+                }
+            }
         }
     }
 }

@@ -37,17 +37,39 @@ final class PondBeatRing: @unchecked Sendable {
     }
     deinit { buf.deallocate() }
 
-    /// tap 线程调用。right 为 nil = 单声道。
+    /// tap 线程调用。right 为 nil = 单声道。按环边界拆成最多两段连续拷贝/混音，减少每样本掩码开销。
     func write(left: UnsafePointer<Float>, right: UnsafePointer<Float>?, frames: Int, sampleRate: Double,
                now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard frames > 0 else { return }
-        var w = head.withLock { $0.written }
-        for i in 0..<frames {
-            let v = right.map { (left[i] + $0[i]) * 0.5 } ?? left[i]
-            buf[w & Self.mask] = v.isFinite ? v : 0
-            w += 1
+        let startW = head.withLock { $0.written }
+        // 若单次写入超过环长，仅需写最后 capacity 个样本
+        let skip = frames > Self.capacity ? frames - Self.capacity : 0
+        let n = frames - skip
+        var w = startW + skip
+        var srcOffset = skip
+        var rem = n
+        while rem > 0 {
+            let idx = w & Self.mask
+            let seg = min(rem, Self.capacity - idx)
+            let dst = buf.advanced(by: idx)
+            let lPtr = left.advanced(by: srcOffset)
+            if let rBase = right {
+                let rPtr = rBase.advanced(by: srcOffset)
+                for i in 0..<seg {
+                    let v = (lPtr[i] + rPtr[i]) * 0.5
+                    dst[i] = v.isFinite ? v : 0
+                }
+            } else {
+                for i in 0..<seg {
+                    let v = lPtr[i]
+                    dst[i] = v.isFinite ? v : 0
+                }
+            }
+            w += seg
+            srcOffset += seg
+            rem -= seg
         }
-        let total = w
+        let total = startW + frames
         head.withLock { h in
             h.written = total
             h.sampleRate = sampleRate > 0 ? sampleRate : 44_100
@@ -58,9 +80,16 @@ final class PondBeatRing: @unchecked Sendable {
 
     var snapshot: Head { head.withLock { $0 } }
 
-    /// 拷出 [start, start+count)（调用方保证没被覆盖）。
+    /// 拷出 [start, start+count)（调用方保证没被覆盖）。按环边界最多两段 memcpy。
     func read(into dst: UnsafeMutablePointer<Float>, from start: Int, count: Int) {
-        for i in 0..<count { dst[i] = buf[(start + i) & Self.mask] }
+        guard count > 0 else { return }
+        let idx = start & Self.mask
+        let first = min(count, Self.capacity - idx)
+        memcpy(dst, buf.advanced(by: idx), first &* MemoryLayout<Float>.stride)
+        let second = count - first
+        if second > 0 {
+            memcpy(dst.advanced(by: first), buf, second &* MemoryLayout<Float>.stride)
+        }
     }
 }
 
@@ -146,16 +175,19 @@ final class PondBeatAnalyzer {
     }
 
     private func adopt(sampleRate sr: Double) {
-        sampleRate = sr
-        let bw = Float(sr) / Float(Self.fftSize)
+        sampleRate = sr > 0 ? sr : 44_100
+        let bw = Float(sampleRate) / Float(Self.fftSize)
         for i in 0..<6 {
-            binLo[i] = max(1, Int(Self.bands[i].low / bw))
-            binHi[i] = min(Self.binCount - 1, Int(Self.bands[i].high / bw))
+            let lo = max(1, min(Self.binCount - 1, Int(Self.bands[i].low / bw)))
+            binLo[i] = lo
+            binHi[i] = max(lo, min(Self.binCount - 1, Int(Self.bands[i].high / bw)))
             hiDB[i] = Self.bands[i].ceilingDB
             loDB[i] = Self.bands[i].floorDB
         }
-        fluxLo = max(1, Int(40 / bw))
-        fluxHi = min(Self.binCount - 1, Int(150 / bw))
+        // 高采样率（如 192kHz DAC，bw=187.5Hz）下保证 fluxHi >= fluxLo，避免 ClosedRange 倒置崩溃
+        fluxLo = max(1, min(Self.binCount - 1, Int(40 / bw)))
+        fluxHi = max(fluxLo, min(Self.binCount - 1, Int(150 / bw)))
+        prevLog.update(repeating: 0, count: Self.binCount)
     }
 
     /// 停播 / 换歌：电平归零，起拍检测重新学噪底。
@@ -240,14 +272,14 @@ final class PondBeatAnalyzer {
             levels[i] += (target - levels[i]) * (target > levels[i] ? atk : rel)
         }
 
-        // 低频起拍：只看底鼓段 40–150 Hz 的对数压缩谱正向变化（贝斯线/人声基频的颤音不算拍子）
+        // 低频起拍：只看底鼓段 40–150 Hz 的对数压缩谱正向变化（仅更新窗口内 bin，避免白算其余 ~509 个 bin 的 log1pf）
         var flux: Float = 0
         for b in fluxLo...fluxHi {
             let c = log1pf(mags[b] * 1000)
             flux += max(0, c - prevLog[b])
+            prevLog[b] = c
         }
         flux /= Float(fluxHi - fluxLo + 1)
-        for b in 0..<Self.binCount { prevLog[b] = log1pf(mags[b] * 1000) }
         // 底鼓此刻得真有分量才算拍：人声颤音、hi-hat 漏下来的低频起伏不算，也不占冷却（否则紧跟着的真鼓点被吞掉）
         // 鼓点 = 底鼓段比前两跳最低处猛涨 ≥ 4dB；颤音只是来回晃 1–2dB
         let jump = lowDB - min(kickDB1, kickDB2)
@@ -393,33 +425,5 @@ enum PondBeatDemo {
         let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("pond-beat-demo.wav")
         try d.write(to: url)
         return url
-    }
-}
-
-/// 设置 → 鱼池：「跟着音乐起波纹」开关 + 强度 + 鱼对节拍。`PondPickerForm` 与融合设置页的鱼池页共用。
-struct PondBeatSettingsSection: View {
-    @AppStorage(PondBeat.enabledKey) private var on = true
-    @AppStorage(PondBeat.strengthKey) private var strength = PondBeat.defaultStrength
-    @AppStorage(PondBeat.fishKey) private var fish = PondScene.BeatFishResponse.sway.rawValue
-
-    var body: some View {
-        Section {
-            Toggle("跟着音乐起波纹", isOn: $on)
-            if on {
-                HStack(spacing: 10) {
-                    Image(systemName: "drop").foregroundStyle(.secondary)
-                    Slider(value: $strength, in: 0.15...1)
-                    Image(systemName: "water.waves").foregroundStyle(.secondary)
-                }
-                Picker("鱼对节拍", selection: $fish) {
-                    Text("不理会").tag(PondScene.BeatFishResponse.ignore.rawValue)
-                    Text("轻微摆尾").tag(PondScene.BeatFishResponse.sway.rawValue)
-                }
-                .pickerStyle(.segmented)
-            }
-        } header: { Text("音乐波纹") } footer: {
-            Text(on ? "重拍时在池心或空旷处荡开一圈柔和的涟漪（避开鱼，不会把鱼吓跑），人声让水底的光纹更亮、流得快一点；暂停后一两秒水面平静下来。"
-                    : "水面不随音乐起波纹（手指点水、字入水照旧）。")
-        }
     }
 }

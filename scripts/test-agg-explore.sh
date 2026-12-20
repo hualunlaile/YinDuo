@@ -90,7 +90,7 @@ fail() { echo "✗ 接线：$1"; exit 1; }
 grep -q 'AggExploreEntries()' Cores/YinDuo/Aggregate/AggTodayPage.swift || fail "今天页底部没放入口"
 awk '/offPlatforms$/{a=NR} /AggExploreEntries\(\)/{b=NR} END{exit !(a && b && b>a)}' Cores/YinDuo/Aggregate/AggTodayPage.swift || fail "入口要在今天页最下面（平台分组之后）"
 grep -q 'CoreSlots.pushPage(player: player, route: route' App/MusicDock.swift && grep -q 'AggExplorePage(player: player, route: route' Cores/YinDuo/CoreSlots.swift || fail "MusicDock 没有面板内推页"
-grep -q 'backEnabled: songMenu.queueOpen || (!paletteOpen && !explore.stack.isEmpty)' App/MusicDock.swift || fail "推进页没开右滑返回"
+grep -q 'backEnabled: canSwipeBack' App/MusicDock.swift && grep -q '!explore.stack.isEmpty' App/MusicDock.swift || fail "推进页没开右滑返回"
 grep -q 'AggTodayListDetail(player: player, list: l' Cores/YinDuo/Aggregate/AggExplorePage.swift || fail "歌单/榜单详情要复用今天页详情页"
 grep -q 'ExploreCategoryModel.shared(title)' "$bridge" || fail "歌单流要复用上游 ExploreCategoryModel"
 grep -q 'ExploreCategory.all(of: providers' "$bridge" || fail "分类要复用上游 ExploreCategory.all"

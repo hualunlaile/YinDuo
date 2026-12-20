@@ -27,16 +27,18 @@ public final class PondController {
         guard let t = catalog.theme(id) else { return }
         themeID = id
         baseTheme = t
+        sleepDirty = true
         let tinted = t.moodTinted(mood.shown, mood.level)
-        scene.setTheme(sleepLevel > 0 ? Self.sleepLook(tinted, sleepLevel) : tinted)
+        scene.setTheme(sleepLevel > 0 ? Self.sleepLook(tinted, sleepLevel, dim: sleepDim) : tinted)
     }
 
     /// 直接换成一份现成的主题（用户自选照片做池底：目录外的主题，id 每换一张图都不同，渲染器才会重新读图）。
     public func setTheme(_ t: PondTheme) {
         themeID = t.id
         baseTheme = t
+        sleepDirty = true
         let tinted = t.moodTinted(mood.shown, mood.level)
-        scene.setTheme(sleepLevel > 0 ? Self.sleepLook(tinted, sleepLevel) : tinted)
+        scene.setTheme(sleepLevel > 0 ? Self.sleepLook(tinted, sleepLevel, dim: sleepDim) : tinted)
     }
 
     // MARK: 睡眠模式

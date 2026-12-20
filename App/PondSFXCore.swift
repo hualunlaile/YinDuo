@@ -68,11 +68,11 @@ struct PondSFXLimiter {
 
     /// 窗口到点就发出合并后的声部；声部已满则丢弃。
     mutating func flush(now: Double) -> Voice? {
-        guard let p = pending, now - p.start >= window - 0.001 else { return nil }
+        guard let p = pending, now - p.start >= max(0, window) - 0.001 else { return nil }
         pending = nil
         ends.removeAll { $0 <= now }
-        guard ends.count < maxVoices else { dropped += p.n; return nil }
-        ends.append(now + voiceLife)
+        guard maxVoices > 0, ends.count < maxVoices else { dropped += p.n; return nil }
+        ends.append(now + max(0, voiceLife))
         peakConcurrent = max(peakConcurrent, ends.count)
         emitted += 1
         return Voice(x: p.xSum / Float(p.n), size: p.size, merged: p.n)
@@ -291,12 +291,15 @@ struct PondSwishEnvelope {
 
     /// 推进 dt 秒，返回当前音量。
     @discardableResult
-    mutating func tick(now: Double, dt: Double) -> Float {
-        if lastDrag >= 0, now - lastDrag <= holdAfterDrag {
+    mutating func tick(now: Double, dt rawDt: Double) -> Float {
+        let dt = rawDt.isFinite ? max(0, rawDt) : 0
+        if fadeStart == nil, lastDrag >= 0, now >= lastDrag, now - lastDrag <= holdAfterDrag {
             level += (target - level) * Float(1 - exp(-dt / 0.06))
         } else if level > 0 {
             if fadeStart == nil { fadeStart = now; fadeStartLevel = level }
-            let p = Float((now - fadeStart!) / fadeOut)
+            guard fadeOut > 1e-5 else { level = 0; return 0 }
+            let elapsed = now - fadeStart!
+            let p = elapsed.isFinite ? min(max(Float(elapsed / fadeOut), 0), 1) : 1
             level = p >= 1 ? 0 : fadeStartLevel * (1 - p)
         }
         return level

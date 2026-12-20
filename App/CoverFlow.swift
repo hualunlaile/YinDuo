@@ -706,7 +706,7 @@ extension FoldFlowState {
             center = cursor.map { min(max(0, $0), player.queue.count - 1) } ?? player.index
         }
         current = player.cover
-        currentLoaded = (player.queue.isEmpty || player.isCurrentTrackLoaded) && center == player.index || player.queue.isEmpty
+        currentLoaded = player.queue.isEmpty || (player.isCurrentTrackLoaded && center == player.index)
         self.shift = shift
         self.turns = turns
         playing = player.isPlaying && (player.queue.isEmpty || center == player.index)
@@ -1158,20 +1158,6 @@ enum FoldShelfTone {
         if memo.count > 64 { memo.removeAll() }
         memo[key] = c
         return c
-    }
-}
-
-/// 陀螺仪晃专辑：每张卡绕自己的中心轻轻转（最多 ±8°），近的（中间）横向挪得多、远的挪得少 → 视差
-private struct FoldFlowSway: ViewModifier {
-    let distance: CGFloat
-    @ObservedObject private var tilt = FoldFlowTilt.shared
-
-    func body(content: Content) -> some View {
-        content
-            .rotation3DEffect(.degrees(tilt.deg.x), axis: (x: 0, y: 1, z: 0), perspective: 0.45)
-            .rotation3DEffect(.degrees(-tilt.deg.y), axis: (x: 1, y: 0, z: 0), perspective: 0.45)
-            .offset(x: CGFloat(tilt.deg.x) * FoldFlowModeRules.parallax(distance),
-                    y: CGFloat(-tilt.deg.y) * FoldFlowModeRules.parallax(distance) * 0.5)
     }
 }
 

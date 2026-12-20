@@ -21,17 +21,13 @@ final class AggPlayback: ObservableObject {
     @Published private(set) var likes: [String: [String: LikeState]] = [:]
     @Published private(set) var likeTarget: [String: Bool] = [:]
 
-    /// 多平台聚合界面开关（同 AlbumCard / MusicPanel 的 @AppStorage("aggUI")，默认开）。关了回到原来的按平台直取。
-    static var enabled: Bool { UserDefaults.standard.object(forKey: "aggUI") as? Bool ?? true }
-
     private var source: YDAggSource { .shared }
 
     // MARK: 点歌分发
 
     /// 取这首的音频：手动指定 > 音质最高（同档按平台顺序）> 歌曲自己的平台；一家放不了换下一家。
     static func load(_ song: YDSong) async throws -> NowSong {
-        guard enabled else { return try await PlatformSources.load(song) }
-        return try await shared.load(song)
+        try await shared.load(song)
     }
 
     private func load(_ song: YDSong) async throws -> NowSong {
@@ -188,11 +184,6 @@ final class AggPlayback: ObservableObject {
 
     /// 同步到所有已登录平台；全部失败才抛错（Song.toggleLike 据此回滚红心）。
     func like(_ song: YDSong, liked: Bool) async throws {
-        guard Self.enabled else {
-            if song.provider == "qishui" { try await YDQishui.shared.setLiked(song, liked: liked) }
-            else { try await YDPlatforms.shared.setLiked(song, liked: liked, on: song.provider) }
-            return
-        }
         let ps = YDAggCore.shared.platforms
         let result = await sync(song, liked: liked, on: ps)
         SongMenuCenter.shared.say(Self.summary(result))

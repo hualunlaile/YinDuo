@@ -51,10 +51,14 @@ kernel void pond_wave_step(texture2d<float, access::read> src [[texture(0)]],
     float avg = (l + r + u + d) * 0.25;
     float vel = (c.y + (avg - c.x) * 2.0) * p.damping;
     float hgt = c.x + vel;
+    float2 gf = float2(g);
     for (uint i = 0; i < p.count; i++) {
-        float dd = distance(float2(g), drops[i].pos);
-        if (dd < drops[i].radius) {
-            hgt += drops[i].strength * (cos(dd / drops[i].radius * M_PI_F) * 0.5 + 0.5);
+        float2 dv = gf - drops[i].pos;
+        float r = drops[i].radius;
+        float d2 = dot(dv, dv);
+        if (d2 < r * r) {
+            float dd = sqrt(d2);
+            hgt += drops[i].strength * (cos(dd / r * M_PI_F) * 0.5 + 0.5);
         }
     }
     float2 e = min(float2(g), float2(mx) - float2(g));
@@ -114,17 +118,18 @@ static float2 surfGrad(texture2d<float> hm, float2 uv, constant PondUniforms& u)
 
 static float voroEdge(float2 x, float t) {
     float2 n = floor(x), f = fract(x);
-    float f1 = 8.0, f2 = 8.0;
+    float f1 = 64.0, f2 = 64.0;
     for (int j = -1; j <= 1; j++) {
         for (int i = -1; i <= 1; i++) {
             float2 gq = float2(float(i), float(j));
             float2 o = hash22(n + gq);
             o = 0.5 + 0.42 * sin(t * (0.6 + o.yx * 0.5) + 6.2831 * o);
-            float d = length(gq + o - f);
-            if (d < f1) { f2 = f1; f1 = d; } else if (d < f2) { f2 = d; }
+            float2 v = gq + o - f;
+            float d2 = dot(v, v);
+            if (d2 < f1) { f2 = f1; f1 = d2; } else if (d2 < f2) { f2 = d2; }
         }
     }
-    return f2 - f1;
+    return sqrt(f2) - sqrt(f1);
 }
 
 // 焦散：两层 Voronoi 边网 + 扭曲，模拟水面把阳光聚成的亮网
@@ -506,19 +511,26 @@ fragment float4 pond_bed_lite(FSOut in [[stage_in]],
     float2 uv = in.uv;
     float2 buv = uv * u.bedXform.xy + u.bedXform.zw;
     float3 c = bed.sample(bedSampler, buv).rgb;
+    float2 p = uv * u.u0.xy;
     float2 g = 0.0;
+    bool gSampled = false;
     float gm = 0.0;
     if (u.coverA.x > 0.001) {
-        // 水底封面要水面坡度：只有封面开着才多采这一次
-        g = field.sample(linSampler, uv).xy;
-        float2 gLow = g;
-        if (u.glass.x < 0.5) {
-            float2 cc0 = u.coverRect.xy / u.u0.xy, hh = u.coverRect.zw * 0.6 / u.u0.xy;
-            gLow = (field.sample(linSampler, cc0).xy + field.sample(linSampler, cc0 + hh).xy + field.sample(linSampler, cc0 - hh).xy
-                  + field.sample(linSampler, cc0 + float2(hh.x, -hh.y)).xy + field.sample(linSampler, cc0 + float2(-hh.x, hh.y)).xy) * 0.2;
+        // 先做封面包围盒早退，避免全屏像素白采 1–6 次 field 纹理
+        float2 hb = u.coverRect.zw;
+        float reach = 26.0 + u.coverA.w * 40.0 + 2.0 * min(hb.x, hb.y) * 0.45;
+        if (all(abs(p - u.coverRect.xy) <= hb + reach)) {
+            g = field.sample(linSampler, uv).xy;
+            gSampled = true;
+            float2 gLow = g;
+            if (u.glass.x < 0.5) {
+                float2 cc0 = u.coverRect.xy / u.u0.xy, hh = u.coverRect.zw * 0.6 / u.u0.xy;
+                gLow = (field.sample(linSampler, cc0).xy + field.sample(linSampler, cc0 + hh).xy + field.sample(linSampler, cc0 - hh).xy
+                      + field.sample(linSampler, cc0 + float2(hh.x, -hh.y)).xy + field.sample(linSampler, cc0 + float2(-hh.x, hh.y)).xy) * 0.2;
+            }
+            float4 bc = bedCover(c, p, g, gLow, cover, bed, u);
+            c = bc.rgb; gm = bc.a;
         }
-        float4 bc = bedCover(c, uv * u.u0.xy, g, gLow, cover, bed, u);
-        c = bc.rgb; gm = bc.a;
     }
     float2 k = caus.sample(linSampler, uv).xy;
     float cs = k.x, focus = k.y;
@@ -529,7 +541,11 @@ fragment float4 pond_bed_lite(FSOut in [[stage_in]],
     c *= amt;
     float3 addc = u.light.rgb * ca * (cs * 0.05 + max(focus, 0.0) * 0.05);
     c += addc;
-    float4 cc = u.capA.x > 0.001 ? bedCaption(c, uv * u.u0.xy, g, amt, addc, caption, u) : float4(c, 0.0);
+    float4 cc = float4(c, 0.0);
+    if (u.capA.x > 0.001 && all(abs(p - u.capRect.xy) <= u.capRect.zw + 10.0)) {
+        if (!gSampled) { g = field.sample(linSampler, uv).xy; }
+        cc = bedCaption(c, p, g, amt, addc, caption, u);
+    }
     return float4(cc.rgb * u.light.rgb * u.light.w, max(cc.a * 0.45, gm * mix(1.1, 0.4, u.coverB.w)));
 }
 
@@ -835,9 +851,13 @@ fragment float4 pond_surface(FSOut in [[stage_in]],
     float2 off = -g * u.u0.w / u.u0.xy * (1.0 - 0.6 * m);
     float disp = 0.07 * (1.0 - m);
     float3 c;
-    c.r = under.sample(linSampler, uv + off * (1.0 + disp)).r;
-    c.g = under.sample(linSampler, uv + off).g;
-    c.b = under.sample(linSampler, uv + off * (1.0 - disp)).b;
+    if (disp < 1e-4) {
+        c = under.sample(linSampler, uv + off).rgb;
+    } else {
+        c.r = under.sample(linSampler, uv + off * (1.0 + disp)).r;
+        c.g = under.sample(linSampler, uv + off).g;
+        c.b = under.sample(linSampler, uv + off * (1.0 - disp)).b;
+    }
     c *= u.tint.rgb;
 
     float2 d = min(uv, 1.0 - uv) * u.u0.xy;

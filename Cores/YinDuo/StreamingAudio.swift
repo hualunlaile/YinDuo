@@ -47,7 +47,8 @@ final class StreamingAudio: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private var tResolved: Double = 0, tFirstByte: Double = 0
     private var loggedReady = false
     private var session: URLSession?
-    private var waiters: [(complete: Bool, c: CheckedContinuation<Void, Error>)] = []
+    private var nextWaiterID: UInt64 = 1
+    private var waiters: [UInt64: (complete: Bool, c: CheckedContinuation<Void, Error>)] = [:]
 
     private init(songID: String, url: URL, seconds: Double, headKey: String) {
         self.songID = songID
@@ -134,20 +135,25 @@ final class StreamingAudio: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     func waitReady() async throws { try await wait(complete: false) }
 
     func wait(complete needComplete: Bool) async throws {
+        // 每位等待者分配独立 token：取消单个 Task 绝不误杀共享同一流的其他等待者，且锁内二次核对 Task.isCancelled 杜绝取消竞态挂起
+        let waiterID: UInt64 = lock.withLock {
+            let id = nextWaiterID
+            nextWaiterID &+= 1
+            return id
+        }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
                 lock.lock()
+                if Task.isCancelled { lock.unlock(); c.resume(throwing: CancellationError()); return }
                 if let failure { lock.unlock(); c.resume(throwing: failure); return }
                 if needComplete ? complete : ready { lock.unlock(); c.resume(); return }
-                waiters.append((needComplete, c))
+                waiters[waiterID] = (needComplete, c)
                 lock.unlock()
             }
         } onCancel: { [weak self] in
             guard let self else { return }
-            self.lock.lock()
-            let w = self.waiters; self.waiters = []
-            self.lock.unlock()
-            w.forEach { $0.c.resume(throwing: CancellationError()) }
+            let removed = self.lock.withLock { self.waiters.removeValue(forKey: waiterID) }
+            removed?.c.resume(throwing: CancellationError())
         }
     }
 
@@ -283,12 +289,16 @@ final class StreamingAudio: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard !cancelled, failure == nil else { return }
+        let alreadyFailed = lock.withLock { failure != nil }
+        guard !cancelled, !alreadyFailed else { return }
         if received >= total, total > 0 {
             try? handle?.synchronize()
             try? handle?.close(); handle = nil
-            lock.withLock { complete = written == total }
-            if !complete { fail(YDError.unavailable); return }
+            let done: Bool = lock.withLock {
+                complete = written == total
+                return complete
+            }
+            if !done { fail(YDError.unavailable); return }
             saveHeadIfDue(force: true)
             session.finishTasksAndInvalidate(); self.session = nil
             wakeIfReady()
@@ -341,10 +351,13 @@ final class StreamingAudio: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         lock.lock()
         guard !waiters.isEmpty else { lock.unlock(); return }
         let isReady = ready, isComplete = complete
-        let go = waiters.filter { $0.complete ? isComplete : isReady }
-        waiters.removeAll { $0.complete ? isComplete : isReady }
+        var go: [CheckedContinuation<Void, Error>] = []
+        for (id, w) in waiters where (w.complete ? isComplete : isReady) {
+            go.append(w.c)
+            waiters.removeValue(forKey: id)
+        }
         lock.unlock()
-        go.forEach { $0.c.resume() }
+        go.forEach { $0.resume() }
         if isReady && !loggedReady {
             loggedReady = true
             let line = String(format: "%@ 取地址 %.2fs 首字节 %.2fs 能放 %.2fs 已下 %dKB/%dKB 头 %dKB %@\n",
@@ -357,7 +370,7 @@ final class StreamingAudio: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private func fail(_ error: Error) {
         lock.lock()
         if failure == nil { failure = error }
-        let w = waiters; waiters = []
+        let w = Array(waiters.values); waiters.removeAll()
         lock.unlock()
         w.forEach { $0.c.resume(throwing: error) }
         if !(error is CancellationError) {

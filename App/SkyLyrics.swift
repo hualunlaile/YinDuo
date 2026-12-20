@@ -8,7 +8,7 @@ import SwiftUI
 @MainActor
 final class SkyLyrics {
     struct Glyph {
-        let key: Int
+        let key: UInt64
         let ch: String
         let size: CGFloat
         let home: CGPoint
@@ -47,8 +47,26 @@ final class SkyLyrics {
     static let shadowOffset = CGPoint(x: 26, y: 44)
     private var cache: [Int: [Glyph]] = [:]
     private var stage: Stage?
-    private var landed = Set<Int>()
+    private var linesSignature: Int?
+    private var landed = Set<UInt64>()
     private var lastT: Double = -10
+
+    @inline(__always)
+    static func glyphKey(lineID: Int, charIndex: Int) -> UInt64 {
+        (UInt64(UInt32(bitPattern: Int32(truncatingIfNeeded: lineID))) << 32) | UInt64(UInt32(truncatingIfNeeded: charIndex))
+    }
+
+    /// 识别切歌 / 歌词更新（避免不同歌曲共享 id = 0,1,2... 导致缓存串词）。
+    private static func signature(of lines: [LyricLine]) -> Int {
+        var hasher = Hasher()
+        hasher.combine(lines.count)
+        if let first = lines.first { hasher.combine(first.id); hasher.combine(first.start); hasher.combine(first.text) }
+        if let mid = lines.indices.contains(lines.count / 2) ? lines[lines.count / 2] : nil {
+            hasher.combine(mid.id); hasher.combine(mid.start); hasher.combine(mid.text)
+        }
+        if let last = lines.last { hasher.combine(last.id); hasher.combine(last.start); hasher.combine(last.text) }
+        return hasher.finalize()
+    }
 
     static let enterLead = 0.9
     static let enterDur = 0.55
@@ -66,12 +84,19 @@ final class SkyLyrics {
     }
 
     func frame(t: Double, lines: [LyricLine], stage st: Stage, controller: PondController) -> [Item] {
+        let sig = Self.signature(of: lines)
+        if sig != linesSignature {
+            cache.removeAll()
+            landed.removeAll()
+            linesSignature = sig
+            lastT = -10
+        }
         if stage != st { cache.removeAll(); stage = st }
         // 拖进度 / 重新开始：之前的字算已经落过了，不补放
         if abs(t - lastT) > 1.0 {
             landed.removeAll()
             for l in lines where l.end + Self.fallDur + Double(l.text.count) * Self.stagger(l.text.count) < t {
-                for i in 0..<l.text.count { landed.insert(l.id * 1000 + i) }
+                for i in 0..<l.text.count { landed.insert(Self.glyphKey(lineID: l.id, charIndex: i)) }
             }
         }
         lastT = t
@@ -193,7 +218,7 @@ final class SkyLyrics {
             }
             land.x = min(max(land.x, st.pond.minX + 24), st.pond.maxX - 24)
             land.y = min(max(land.y, st.pond.minY + 24), st.pond.maxY - 24)
-            out.append(Glyph(key: l.id * 1000 + i, ch: c, size: size, home: home, rot: rot, from: from, ctrl: ctrl,
+            out.append(Glyph(key: Self.glyphKey(lineID: l.id, charIndex: i), ch: c, size: size, home: home, rot: rot, from: from, ctrl: ctrl,
                              fromRot: (h(l.id, i, 8) - 0.5) * 1.4, fromScale: fromScale, land: land,
                              landScale: landScale, tumble: (h(l.id, i, 10) - 0.5) * 0.9,
                              order: order, count: visible))

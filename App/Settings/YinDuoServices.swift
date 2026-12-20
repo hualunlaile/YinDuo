@@ -16,13 +16,18 @@ enum YinDuoRemote {
     static let noticeApp = "yinduo"
     static var userAgent: String { "YinDuo-iOS/\(YinDuoAbout.version)" }
 
-    static func get(_ url: URL) async -> Data? {
+    /// 复用单一临时会话，避免每次请求新建 URLSession 未 invalidate 造成系统资源泄漏。
+    private static let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 12
         cfg.httpShouldSetCookies = false
+        return URLSession(configuration: cfg)
+    }()
+
+    static func get(_ url: URL) async -> Data? {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await URLSession(configuration: cfg).data(for: req),
+        guard let (data, resp) = try? await session.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return data
     }
@@ -81,7 +86,7 @@ enum YinDuoAbout {
     @MainActor static func open(_ url: URL) {
         let host = url.host ?? ""
         if url.scheme == "snssdk1128" || host.hasSuffix("douyin.com") || host.hasSuffix("iesdouyin.com") {
-            UIApplication.shared.open(url.scheme == "snssdk1128" ? url : url, options: [:]) { ok in
+            UIApplication.shared.open(url, options: [:]) { ok in
                 if !ok { UIApplication.shared.open(douyinWeb) }
             }
         } else {
@@ -170,6 +175,18 @@ final class YinDuoNotices: ObservableObject {
     @AppStorage("yinduoNoticeShown") private var shownRaw = ""
     @AppStorage("yinduoNoticeCache") private var cacheRaw = ""
 
+    /// 保序去重追加并按 FIFO 保留最近 limit 条（修复原 Array(Set).suffix(200) 因 Set 随机哈希顺序丢弃刚读通知的问题）。
+    nonisolated static func appendBounded(_ raw: String, adding ids: [String], limit: Int = 200) -> String {
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for part in raw.split(separator: ",") {
+            let s = String(part)
+            if seen.insert(s).inserted { ordered.append(s) }
+        }
+        for id in ids where seen.insert(id).inserted { ordered.append(id) }
+        return ordered.suffix(limit).joined(separator: ",")
+    }
+
     private var read: Set<String> { Set(readRaw.split(separator: ",").map(String.init)) }
     var unread: Int { items.filter { !read.contains($0.id) }.count }
     func isRead(_ n: YinDuoNotice) -> Bool { read.contains(n.id) }
@@ -180,9 +197,9 @@ final class YinDuoNotices: ObservableObject {
 
     func markRead(_ n: YinDuoNotice) {
         guard !read.contains(n.id) else { return }
-        readRaw = (Array(read) + [n.id]).suffix(200).joined(separator: ",")
+        readRaw = Self.appendBounded(readRaw, adding: [n.id])
     }
-    func markAllRead() { readRaw = (Array(read) + items.map(\.id)).suffix(200).joined(separator: ",") }
+    func markAllRead() { readRaw = Self.appendBounded(readRaw, adding: items.map(\.id)) }
 
     func refresh() async {
         guard let data = await YinDuoRemote.get(YinDuoRemote.noticeURL) else { return }
@@ -194,7 +211,7 @@ final class YinDuoNotices: ObservableObject {
         if let d = try? JSONEncoder().encode(items) { cacheRaw = String(decoding: d, as: UTF8.self) }
         let shown = Set(shownRaw.split(separator: ",").map(String.init))
         if popup == nil, let n = items.first(where: { $0.popup != false && !shown.contains($0.id) && !read.contains($0.id) }) {
-            shownRaw = (Array(shown) + [n.id]).suffix(200).joined(separator: ",")
+            shownRaw = Self.appendBounded(shownRaw, adding: [n.id])
             popup = n
             AppLog.write("notice 弹出 \(n.id)")
         }

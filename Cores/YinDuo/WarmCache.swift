@@ -59,13 +59,19 @@ enum WarmRules {
         e.sorted { $0.lastPlayed != $1.lastPlayed ? $0.lastPlayed > $1.lastPlayed : $0.id < $1.id }
     }
 
-    /// 超出 30 首 / 800MB 从最旧的删起；返回 (留下, 删掉)。
+    /// 超出 30 首 / 800MB 从最旧的删起（保留装箱策略：单首超大时跳过它但继续保留后续较新的小歌，同时防负字节/溢出）；返回 (留下, 删掉)。
     static func evict(_ entries: [WarmEntry], maxCount: Int = maxCount, maxBytes: Int64 = maxBytes)
         -> (keep: [WarmEntry], drop: [WarmEntry]) {
         var keep: [WarmEntry] = [], drop: [WarmEntry] = []
         var total: Int64 = 0
         for e in sorted(entries) {
-            if keep.count < maxCount, total + e.bytes <= maxBytes { keep.append(e); total += e.bytes } else { drop.append(e) }
+            guard e.bytes >= 0 else { drop.append(e); continue }
+            let (nextTotal, overflow) = total.addingReportingOverflow(e.bytes)
+            if keep.count < maxCount, !overflow, nextTotal <= maxBytes {
+                keep.append(e); total = nextTotal
+            } else {
+                drop.append(e)
+            }
         }
         return (keep, drop)
     }
@@ -113,10 +119,10 @@ enum WarmRules {
     }
 
     /// 推荐流的歌该插在队列的第几位：队里有兜底缓存歌就插在它们前面（且不越过正在放的这首），
-    /// 没有就返回 nil（接队尾）。保证「下一首是推荐」，兜底歌只在没有推荐可放时才有机会响。
+    /// 没有就返回 nil（接队尾）。返回值严格落在 0...ids.count 内防止越界崩溃。
     static func feedInsertIndex(_ ids: [String], current: Int, backup: Set<String>) -> Int? {
-        guard let at = ids.firstIndex(where: { backup.contains($0) }) else { return nil }
-        return max(at, current + 1)
+        guard !ids.isEmpty, let at = ids.firstIndex(where: { backup.contains($0) }) else { return nil }
+        return min(ids.count, max(at, max(0, current + 1)))
     }
 }
 
@@ -134,6 +140,11 @@ final class WarmCache: ObservableObject {
     private var bypass: Set<String> = []
     /// 正在落盘的（同一首不重复复制）。
     private var saving: Set<String> = []
+    /// 清理代际：每次实际 remove 递增，配合串行 ioQueue 彻底消除 touch 写盘与 deleteFiles 删盘之间的 TOCTOU 僵尸 .json 竞态。
+    private var purgeEpoch: UInt64 = 0
+    private let ioQueue = DispatchQueue(label: "me.rrmm.yinduo.warmcache.io", qos: .utility)
+    private final class DiskState: @unchecked Sendable { var epoch: UInt64 = 0 }
+    private let diskState = DiskState()
 
     let dir: URL = {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -259,7 +270,12 @@ final class WarmCache: ObservableObject {
         let e = entries[i]
         entries = WarmRules.sorted(entries)
         let url = dir.appendingPathComponent(WarmRules.safeName(e.id) + ".json")
-        Task.detached(priority: .utility) { if let d = try? JSONEncoder().encode(e) { try? d.write(to: url, options: .atomic) } }
+        let epoch = purgeEpoch
+        let state = diskState
+        ioQueue.async {
+            guard state.epoch == epoch else { return }
+            if let d = try? JSONEncoder().encode(e) { try? d.write(to: url, options: .atomic) }
+        }
     }
 
     // MARK: 删
@@ -270,40 +286,32 @@ final class WarmCache: ObservableObject {
         remove(r.drop)
     }
 
-    func clearAll() { remove(entries) }
+    func clearAll() {
+        guard !entries.isEmpty else { return }
+        remove(entries)
+    }
 
     private func remove(_ drop: [WarmEntry]) {
+        guard !drop.isEmpty else { return }
+        purgeEpoch &+= 1
+        let newEpoch = purgeEpoch
         let ids = Set(drop.map(\.id))
         entries.removeAll { ids.contains($0.id) }
-        deleteFiles(drop)
+        deleteFiles(drop, bumpEpochTo: newEpoch)
     }
 
-    private func deleteFiles(_ drop: [WarmEntry]) {
-        let fm = FileManager.default
-        for e in drop {
-            try? fm.removeItem(at: dir.appendingPathComponent(e.audioFile))
-            if let c = e.coverFile { try? fm.removeItem(at: dir.appendingPathComponent(c)) }
-            try? fm.removeItem(at: dir.appendingPathComponent(WarmRules.safeName(e.id) + ".json"))
-        }
-    }
-}
-
-// MARK: - 设置 → 音乐平台与播放 →「播放」
-
-/// 「秒开缓存」开关 +「已缓存 N 首 · xx MB　清空」。
-struct WarmCacheSettingRows: View {
-    @AppStorage(WarmCache.enabledKey) private var on = true
-    @ObservedObject private var cache = WarmCache.shared
-
-    var body: some View {
-        Toggle("秒开缓存", isOn: $on)
-        HStack {
-            Text("已缓存 \(cache.entries.count) 首 · \(WarmRules.mbText(cache.totalBytes))")
-                .foregroundStyle(.secondary)
-            Spacer()
-            Button("清空", role: .destructive) { cache.clearAll() }
-                .disabled(cache.entries.isEmpty)
-                .buttonStyle(.borderless)
+    private func deleteFiles(_ drop: [WarmEntry], bumpEpochTo newEpoch: UInt64? = nil) {
+        guard !drop.isEmpty || newEpoch != nil else { return }
+        let baseDir = dir
+        let state = diskState
+        ioQueue.sync {
+            if let newEpoch { state.epoch = newEpoch }
+            let fm = FileManager.default
+            for e in drop {
+                try? fm.removeItem(at: baseDir.appendingPathComponent(e.audioFile))
+                if let c = e.coverFile { try? fm.removeItem(at: baseDir.appendingPathComponent(c)) }
+                try? fm.removeItem(at: baseDir.appendingPathComponent(WarmRules.safeName(e.id) + ".json"))
+            }
         }
     }
 }

@@ -41,6 +41,8 @@ public final class PondScene: @unchecked Sendable {
     private var rng: SplitMix64
     private var ambientClock: Float = 0
     private var nextGlyphID: UInt32 = 1
+    private var nextFishID: UInt64 = 1
+    private var landedScratch: [SIMD2<Float>] = []
     private var area: Float { sqrt(size.x * size.y) }
 
     public init(theme: PondTheme, seed: UInt64 = 0x5EED) {
@@ -69,6 +71,7 @@ public final class PondScene: @unchecked Sendable {
     /// 换鱼：保留同种鱼的位置，新增的从池边游进来。
     public func setFish(_ species: [FishSpecies]) {
         var kept: [FishAgent] = []
+        kept.reserveCapacity(species.count)
         var pool = school
         for sp in species {
             if let i = pool.firstIndex(where: { $0.species.id == sp.id }) {
@@ -79,12 +82,20 @@ public final class PondScene: @unchecked Sendable {
                 kept.append(spawn(sp, index: kept.count))
             }
         }
+        // 被移走的鱼：释放它占着的字，防止幽灵锁死
+        if !pool.isEmpty {
+            let removedIDs = Set(pool.map(\.fishID))
+            for gi in glyphs.indices {
+                if let c = glyphs[gi].claimedBy, removedIDs.contains(c) { glyphs[gi].claimedBy = nil }
+            }
+        }
         school = kept
     }
 
     private func spawn(_ sp: FishSpecies, index: Int) -> FishAgent {
         let p = SIMD2<Float>(rng.next(0.2, 0.8) * size.x, rng.next(0.25, 0.75) * size.y)
         var a = FishAgent(species: sp, position: p)
+        a.fishID = nextFishID; nextFishID &+= 1
         a.heading = rng.next(-.pi, .pi)
         a.cruise = rng.next(sp.speed.x, sp.speed.y)
         a.maxSpeed = a.cruise * rng.next(1.6, 1.95)
@@ -229,21 +240,33 @@ public final class PondScene: @unchecked Sendable {
         }
     }
 
+    private func releaseFood(for f: inout FishAgent) {
+        guard let fid = f.food else { return }
+        if let gi = glyphs.firstIndex(where: { $0.id == fid }), glyphs[gi].claimedBy == f.fishID {
+            glyphs[gi].claimedBy = nil
+        }
+        f.food = nil
+    }
+
     private func scare(from q: SIMD2<Float>, power: Float) {
+        let a = area
         for i in school.indices {
-            let L = school[i].length(in: size)
+            let L = school[i].length(area: a)
             let d = school[i].distance(to: q)
             let near = L * 0.9 * (0.8 + power * 0.4)
             let far = L * 2.6
             guard d < far else { continue }
             if d < near {
-                school[i].startle(from: q, delay: rng.next(0, 0.05), strength: 1, rng: &rng)
+                let delay = rng.next(0, 0.05)
+                if delay <= 0.01 { releaseFood(for: &school[i]) }
+                school[i].startle(from: q, delay: delay, strength: 1, rng: &rng)
             } else {
                 // 惊吓在鱼群里传开：远处的鱼晚一点、弱一点
                 let k = 1 - (d - near) / (far - near)
                 if rng.next(0, 1) < 0.35 + k * 0.6 {
-                    school[i].startle(from: q, delay: rng.next(0.12, 0.35) + (1 - school[i].reactivity) * 0.2,
-                                      strength: 0.45 + k * 0.4, rng: &rng)
+                    let delay = rng.next(0.12, 0.35) + (1 - school[i].reactivity) * 0.2
+                    if delay <= 0.01 { releaseFood(for: &school[i]) }
+                    school[i].startle(from: q, delay: delay, strength: 0.45 + k * 0.4, rng: &rng)
                 }
             }
         }
@@ -352,6 +375,18 @@ public final class PondScene: @unchecked Sendable {
             }
             glyphs[i] = g
         }
+        // 移除死亡字前先解绑指向它的鱼，确保每步边界双向不变量严格成立
+        for g in glyphs where g.dead {
+            if let ownerID = g.claimedBy, let fi = school.firstIndex(where: { $0.fishID == ownerID }) {
+                if school[fi].food == g.id {
+                    school[fi].food = nil
+                    if school[fi].state == .feed {
+                        school[fi].enter(.glide, rng: &rng)
+                        school[fi].targetDepth = school[fi].species.depth
+                    }
+                }
+            }
+        }
         glyphs.removeAll { $0.dead }
     }
 
@@ -385,15 +420,19 @@ public final class PondScene: @unchecked Sendable {
     private func keepOverlapOrder() {
         let n = school.count
         guard n > 1 else { return }
+        let a = area
         let gap: Float = 0.06
         for _ in 0..<2 {
             for i in 0..<n {
+                let lenI = school[i].length(area: a)
+                let posI = school[i].position
                 for j in (i + 1)..<n {
-                    let a = school[i], b = school[j]
-                    let r = (a.length(in: size) + b.length(in: size)) * 0.5
-                    guard simd_length_squared(a.position - b.position) < r * r else { continue }
+                    let r = (lenI + school[j].length(area: a)) * 0.5
+                    guard simd_length_squared(posI - school[j].position) < r * r else { continue }
                     // 上一帧谁浅谁就继续在上
-                    let aTop = a.drawDepth != b.drawDepth ? a.drawDepth < b.drawDepth : a.depth < b.depth
+                    let aTop = school[i].drawDepth != school[j].drawDepth
+                        ? school[i].drawDepth < school[j].drawDepth
+                        : school[i].depth < school[j].depth
                     let (top, bot) = aTop ? (i, j) : (j, i)
                     let d = school[bot].depth - school[top].depth
                     if d < gap {
@@ -412,16 +451,25 @@ public final class PondScene: @unchecked Sendable {
         let a = area
         for i in school.indices {
             var f = school[i]
-            let L = f.length(in: size)
+            let L = f.length(area: a)
             f.stateAge += dt
             f.fright = max(0, f.fright - dt * 0.45)
             f.gulp = max(0, f.gulp - dt)
-            if let d = f.pendingStartle {
-                f.pendingStartle!.delay -= dt
-                if d.delay <= 0 { f.beginFlee(from: d.from, strength: d.strength, rng: &rng); f.pendingStartle = nil }
+            if var d = f.pendingStartle {
+                d.delay -= dt
+                if d.delay <= 0 {
+                    releaseFood(for: &f)
+                    f.beginFlee(from: d.from, strength: d.strength, rng: &rng)
+                    f.pendingStartle = nil
+                } else {
+                    f.pendingStartle = d
+                }
             }
             if f.hungerDelay != nil { f.hungerDelay! -= dt }
-            if f.stateAge > f.stateDuration { f.nextNaturalState(rng: &rng) }
+            if f.stateAge > f.stateDuration {
+                if f.state == .feed { releaseFood(for: &f) }
+                f.nextNaturalState(rng: &rng)
+            }
 
             // 深度：时浮时沉，觅食时上浮，受惊下潜
             f.depthTimer -= dt
@@ -432,10 +480,9 @@ public final class PondScene: @unchecked Sendable {
             f.depth += (f.targetDepth - f.depth) * (1 - exp(-dt * (f.state == .flee ? 2.5 : 0.7)))
 
             // 觅食：挑最近的、没被别的鱼盯上的"鱼食"字
-            if f.state != .flee, f.fright < 0.25, f.species.eatsWords,
-               f.food == nil, (f.hungerDelay ?? .infinity) <= 0 || nearbyFood(f, within: L * 1.6) {
+            if f.canSeekFood, (f.hungerDelay ?? .infinity) <= 0 || nearbyFood(f, within: L * 1.6) {
                 if let gi = pickFood(for: f) {
-                    glyphs[gi].claimedBy = i
+                    glyphs[gi].claimedBy = f.fishID
                     f.food = glyphs[gi].id
                     f.enter(.feed, rng: &rng)
                     f.targetDepth = glyphs[gi].depth
@@ -464,7 +511,7 @@ public final class PondScene: @unchecked Sendable {
             case .glide, .feed:
                 break
             }
-            if f.state != .pivot && f.state != .hover && f.state != .flee && f.state != .feed {
+            if f.shouldWander {
                 let w = sin(t * 0.29 + f.wanderSeed) * 0.7 + sin(t * 0.113 + f.wanderSeed * 1.73) * 0.45
                 steer += SIMD2(cos(f.heading + w), sin(f.heading + w)) * 0.62
             }
@@ -472,27 +519,30 @@ public final class PondScene: @unchecked Sendable {
             if f.state == .feed {
                 if var gi = glyphs.firstIndex(where: { $0.id == f.food }), glyphs[gi].phase == .sinking, glyphs[gi].depth < 0.85 {
                     // 路上遇到更近的鱼食就改吃它
+                    let curD2 = simd_distance_squared(glyphs[gi].position, f.spine[0])
                     if let ni = pickFood(for: f), ni != gi,
-                       simd_distance(glyphs[ni].position, f.spine[0]) < simd_distance(glyphs[gi].position, f.spine[0]) * 0.6 {
+                       simd_distance_squared(glyphs[ni].position, f.spine[0]) < curD2 * 0.36 {
                         glyphs[gi].claimedBy = nil
-                        glyphs[ni].claimedBy = i
+                        glyphs[ni].claimedBy = f.fishID
                         f.food = glyphs[ni].id
                         gi = ni
                     }
                     let target = glyphs[gi].position
                     f.targetDepth = glyphs[gi].depth * 0.9
-                    let mouth = f.mouth(in: size)
+                    let mouth = f.mouth(length: L)
                     let to = target - f.spine[0]
                     let dist = simd_length(to)
-                    steer = simd_normalize(to + [1e-3, 0]) * 6 + fwd * 0.3
+                    let dirTo = simd_normalize(to + [1e-3, 0])
+                    steer = dirTo * 6 + fwd * 0.3
                     // 字在身后/侧面时先减速转身，正对时冲过去
-                    let facing = simd_dot(simd_normalize(to + [1e-3, 0]), fwd)
+                    let facing = simd_dot(dirTo, fwd)
                     desiredSpeed = (dist > L * 0.6 ? f.maxSpeed * 1.35 : f.cruise * (0.9 + dist / (L * 0.6) * 1.2)) * (0.45 + 0.55 * max(0, facing))
-                    if simd_distance(mouth, target) < max(L * 0.21, glyphs[gi].fontSize * 0.7) {
+                    let eatR = max(L * 0.21, glyphs[gi].fontSize * 0.7)
+                    if simd_distance_squared(mouth, target) < eatR * eatR {
                         eat(glyphIndex: gi, by: &f, mouth: mouth)
                     }
                 } else {
-                    f.food = nil
+                    releaseFood(for: &f)
                     f.enter(.glide, rng: &rng)
                     f.targetDepth = f.species.depth
                 }
@@ -500,15 +550,18 @@ public final class PondScene: @unchecked Sendable {
             // 群体：分离（避免叠在一起）+ 轻微的结伴
             var sep = SIMD2<Float>.zero, coh = SIMD2<Float>.zero, ali = SIMD2<Float>.zero, nb: Float = 0
             let mid = f.spine[FishAgent.nodes / 3]
+            let nbR = L * 1.6, nbR2 = nbR * nbR
+            let sepR = L * 0.75, invSepR = 1 / sepR
             for j in school.indices where j != i {
                 let o = school[j]
                 let off = mid - o.spine[FishAgent.nodes / 3]
-                let d = simd_length(off)
-                if d < L * 1.6, d > 0.01 {
+                let d2 = simd_length_squared(off)
+                if d2 < nbR2, d2 > 1e-4 {
                     nb += 1
                     coh += o.position
                     ali += SIMD2(cos(o.heading), sin(o.heading))
-                    if d < L * 0.75 { sep += off / d * (L * 0.75 - d) / (L * 0.75) }
+                    let d = sqrt(d2)
+                    if d < sepR { sep += off / d * (sepR - d) * invSepR }
                 }
             }
             if nb > 0 && f.state != .flee && f.state != .feed {
@@ -519,8 +572,12 @@ public final class PondScene: @unchecked Sendable {
             // 怕过的地方绕开
             if let th = f.threat, f.fright > 0.05 {
                 let off = f.position - th
-                let d = simd_length(off)
-                if d < L * 2.5, d > 0.01 { steer += off / d * (1 - d / (L * 2.5)) * 3 * f.fright }
+                let d2 = simd_length_squared(off)
+                let thR = L * 2.5
+                if d2 < thR * thR, d2 > 1e-4 {
+                    let d = sqrt(d2)
+                    steer += off / d * (1 - d / thR) * 3 * f.fright
+                }
             }
             // 池边：提前转回
             let m = L * 0.85
@@ -577,10 +634,15 @@ public final class PondScene: @unchecked Sendable {
             }
             // 从漂着的字下面游过，把字顶开一点
             if f.depth < 0.35 {
+                let pushR = L * 0.3, pushR2 = pushR * pushR
+                let spine2 = f.spine[2]
                 for j in glyphs.indices where glyphs[j].phase == .sinking && glyphs[j].depth < 0.5 && glyphs[j].id != f.food {
-                    let d = glyphs[j].position - f.spine[2]
-                    let l = simd_length(d)
-                    if l < L * 0.3, l > 0.1 { glyphs[j].velocity += d / l * (1 - l / (L * 0.3)) * 60 * dt }
+                    let d = glyphs[j].position - spine2
+                    let d2 = simd_length_squared(d)
+                    if d2 < pushR2, d2 > 0.01 {
+                        let l = sqrt(d2)
+                        glyphs[j].velocity += d / l * (1 - l / pushR) * 60 * dt
+                    }
                 }
             }
             school[i] = f
@@ -589,19 +651,29 @@ public final class PondScene: @unchecked Sendable {
     }
 
     private func nearbyFood(_ f: FishAgent, within r: Float) -> Bool {
-        glyphs.contains { $0.edible && $0.phase == .sinking && $0.depth < 0.8 && $0.claimedBy == nil
-            && simd_distance($0.position, f.position) < r }
+        let r2 = r * r
+        for g in glyphs where g.isEdibleCandidate {
+            if simd_distance_squared(g.position, f.position) < r2 { return true }
+        }
+        return false
     }
 
+    /// 零堆分配单趟选食（替代 indices.filter(...).min(...)）
     private func pickFood(for f: FishAgent) -> Int? {
-        glyphs.indices
-            .filter { glyphs[$0].edible && glyphs[$0].phase == .sinking && glyphs[$0].depth < 0.8 && glyphs[$0].claimedBy == nil }
-            .min { simd_distance(glyphs[$0].position, f.spine[0]) < simd_distance(glyphs[$1].position, f.spine[0]) }
+        var bestIdx: Int? = nil
+        var bestD2 = Float.greatestFiniteMagnitude
+        let head = f.spine[0]
+        for i in glyphs.indices where glyphs[i].isEdibleCandidate {
+            let d2 = simd_distance_squared(glyphs[i].position, head)
+            if d2 < bestD2 { bestD2 = d2; bestIdx = i }
+        }
+        return bestIdx
     }
 
     private func eat(glyphIndex gi: Int, by f: inout FishAgent, mouth: SIMD2<Float>) {
         glyphs[gi].phase = .eaten
         glyphs[gi].age = 0
+        glyphs[gi].claimedBy = nil
         onEvent?(.eat(x: normX(mouth.x)))
         if glyphs[gi].depth < 0.25 { pendingSplashes.append(Splash(position: mouth, radius: 4, strength: -3)) }
         spawnBubbles(at: mouth, count: Int(rng.next(1, 4)), spread: 5)
@@ -655,7 +727,8 @@ public final class PondScene: @unchecked Sendable {
     }
 
     private func stepParticles(_ dt: Float) {
-        var landed: [SIMD2<Float>] = []
+        landedScratch.removeAll(keepingCapacity: true)
+        let bubbleDamp = exp(-2 * dt)
         for i in particles.indices {
             var q = particles[i]
             q.age += dt
@@ -666,14 +739,14 @@ public final class PondScene: @unchecked Sendable {
                 q.z += q.vz * dt
                 if q.z <= 0 && q.vz < 0 {
                     q.dead = true
-                    landed.append(q.position)
+                    landedScratch.append(q.position)
                 }
             case .bubble:
                 q.position += q.velocity * dt
-                q.velocity *= exp(-2 * dt)
+                q.velocity *= bubbleDamp
                 if q.age > q.life {
                     q.dead = true
-                    if q.radius > 2.4 { landed.append(q.position) }
+                    if q.radius > 2.4 { landedScratch.append(q.position) }
                 }
             case .foam:
                 if q.age > q.life { q.dead = true }
@@ -682,7 +755,7 @@ public final class PondScene: @unchecked Sendable {
             particles[i] = q
         }
         particles.removeAll { $0.dead }
-        for p in landed {
+        for p in landedScratch {
             pendingSplashes.append(Splash(position: p, radius: 2.4, strength: -1.6))
             if rng.next(0, 1) < 0.25 { spawnBubbles(at: p, count: 1, spread: 1) }
         }
@@ -730,16 +803,22 @@ public struct FishAgent: Sendable {
     public internal(set) var food: UInt32? = nil
     var wakeClock: Float = 0
     var behaviorSeed: UInt64 = 1
+    var fishID: UInt64 = 0
 
     init(species: FishSpecies, position: SIMD2<Float>) {
         self.species = species
         self.position = position
     }
 
-    public func length(in size: SIMD2<Float>) -> Float { species.length * sqrt(size.x * size.y) * lengthScale }
+    var canSeekFood: Bool { state != .flee && fright < 0.25 && species.eatsWords && food == nil }
+    var shouldWander: Bool { state == .glide || state == .coast || state == .burst }
 
-    func mouth(in size: SIMD2<Float>) -> SIMD2<Float> {
-        spine[0] + SIMD2(cos(heading), sin(heading)) * length(in: size) * 0.02
+    public func length(in size: SIMD2<Float>) -> Float { species.length * sqrt(size.x * size.y) * lengthScale }
+    @inline(__always) func length(area: Float) -> Float { species.length * area * lengthScale }
+
+    func mouth(in size: SIMD2<Float>) -> SIMD2<Float> { mouth(length: length(in: size)) }
+    @inline(__always) func mouth(length L: Float) -> SIMD2<Float> {
+        spine[0] + SIMD2(cos(heading), sin(heading)) * L * 0.02
     }
 
     /// 到身体（头/中/尾三点）的最近距离。
@@ -862,25 +941,33 @@ public struct FishAgent: Sendable {
         }
     }
 
-    /// 渲染用的脊柱：鲤科（亚鲹科式）游法——摆动几乎全在后 1/3，振幅沿体长二次增大，尾尖 ≈ 0.08L；
-    /// 头部有很小的反向摆（反冲）。波长 ≈ 1 个体长。
-    public func renderSpine(in size: SIMD2<Float>) -> [SIMD2<Float>] {
+    /// 零堆分配版本：直接把渲染脊柱写入 GPU 顶点结构缓冲区（PondRenderer 热路径使用）。
+    func writeRenderSpine(in size: SIMD2<Float>, into dst: UnsafeMutableBufferPointer<SIMD2<Float>>) {
         let L = length(in: size)
         let amp = L * 0.08 * (species.tailAmplitude / 0.09)
         let effort = 0.35 + min(tailEffort, 1.8) * 0.65
-        var out = spine
+        let fallbackTan = SIMD2(cos(heading), sin(heading))
+        let invN = 1 / Float(FishAgent.nodes - 1)
+        let twoPi = 2 * Float.pi * 0.95
         for n in 0..<FishAgent.nodes {
-            let t = Float(n) / Float(FishAgent.nodes - 1)
-            let prev = spine[max(0, n - 1)], next = spine[min(FishAgent.nodes - 1, n + 1)]
-            var tan = prev - next
-            let l = simd_length(tan)
-            tan = l > 1e-4 ? tan / l : SIMD2(cos(heading), sin(heading))
+            let t = Float(n) * invN
+            let prev = spine[n > 0 ? n - 1 : 0]
+            let next = spine[n + 1 < FishAgent.nodes ? n + 1 : FishAgent.nodes - 1]
+            let rawTan = prev - next
+            let l2 = simd_length_squared(rawTan)
+            let tan = l2 > 1e-8 ? rawTan / sqrt(l2) : fallbackTan
             let normal = SIMD2(-tan.y, tan.x)
-            // Lighthill 包络：A(x) = a0 + a1·x + a2·x²，头部小反冲、躯干近零、尾部最大
             let env = max(0, 0.04 - 0.16 * t + 1.12 * t * t)
-            let wave = sin(swimPhase - t * 2 * .pi * 0.95) * amp * env * effort
-            out[n] = spine[n] + normal * wave
+            let wave = sin(swimPhase - t * twoPi) * amp * env * effort
+            dst[n] = spine[n] + normal * wave
         }
+    }
+
+    /// 渲染用的脊柱：鲤科（亚鲹科式）游法——摆动几乎全在后 1/3，振幅沿体长二次增大，尾尖 ≈ 0.08L；
+    /// 头部有很小的反向摆（反冲）。波长 ≈ 1 个体长。
+    public func renderSpine(in size: SIMD2<Float>) -> [SIMD2<Float>] {
+        var out = [SIMD2<Float>](repeating: .zero, count: FishAgent.nodes)
+        out.withUnsafeMutableBufferPointer { writeRenderSpine(in: size, into: $0) }
         return out
     }
 }
@@ -911,8 +998,10 @@ public struct FloatingGlyph: Sendable {
     var sinkTime: Float = 6
     var velocity: SIMD2<Float> = .zero
     var edible = false
-    var claimedBy: Int? = nil
+    var claimedBy: UInt64? = nil
     var dead = false
+
+    var isEdibleCandidate: Bool { edible && phase == .sinking && depth < 0.8 && claimedBy == nil }
 
     public init(text: String, fontSize: Float, color: SIMD4<Float>) {
         self.text = text

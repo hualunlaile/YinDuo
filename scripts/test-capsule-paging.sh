@@ -10,7 +10,7 @@ s = Path('App/MusicDock.swift').read_text()
 start = s.find('enum CapsulePaging {')
 assert start >= 0, '缺少胶囊分页手势规则'
 end = s.index('\n}', start) + 2
-Path(sys.argv[1]).write_text('import Foundation\n' + s[start:end] + '''
+Path(sys.argv[1]).write_text('import CoreGraphics\nimport Foundation\n' + s[start:end] + '''
 precondition(CapsulePaging.direction(.init(width: 0, height: -41), projectedY: -43, page: 82) == 1, "上滑应去下一首")
 precondition(CapsulePaging.direction(.init(width: 0, height: 41), projectedY: 43, page: 82) == -1, "下滑应去上一首")
 precondition(CapsulePaging.direction(.init(width: 0, height: -24), projectedY: -86, page: 82) == 1, "快速拨动应按投影距离吸附")

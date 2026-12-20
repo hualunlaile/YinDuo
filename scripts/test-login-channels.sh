@@ -35,7 +35,7 @@ grep -q 'YDQQChannel.allCases' Cores/YinDuo/PanelTabs.swift || fail "QQ 渠道�
 grep -q 'YDQQLogin.shared.scanLogin' Cores/YinDuo/PanelTabs.swift || fail "QQ 扫码未走 YDQQLogin"
 grep -q 'YDQQLogin.shared.sendPhoneCode' Cores/YinDuo/PanelTabs.swift || fail "QQ 手机号未接"
 grep -q 'canResume(channel)' Cores/YinDuo/PanelTabs.swift || fail "QQ 回前台未续等同一张码"
-for f in Cores/YinDuo/PanelTabs.swift Cores/YinDuo/Aggregate/AggMinePage.swift; do
+for f in Cores/YinDuo/Aggregate/AggMinePage.swift; do
   grep -q 'QQLoginPane()' $f || fail "$f 的 QQ 入口没换成 QQLoginPane"
   grep -q 'QRLoginPane()' $f || fail "$f 的汽水入口缺 QRLoginPane"
 done

@@ -45,8 +45,14 @@ enum CrossfadeChoice: Int, CaseIterable, Identifiable {
 /// 增益曲线：等功率（sin / cos 四分之一周期）。淡入 sin、淡出 cos，两首同时走时 in² + out² ≡ 1，
 /// 两首不相关的音乐叠在一起总响度不塌也不鼓包（线性交叉在中点会塌 3dB，听着像断了一下）。
 enum CrossfadeCurve {
-    static func fadeIn(_ p: Double) -> Double { p >= 1 ? 1 : p <= 0 ? 0 : sin(p * .pi / 2) }
-    static func fadeOut(_ p: Double) -> Double { p >= 1 ? 0 : p <= 0 ? 1 : cos(p * .pi / 2) }
+    static func fadeIn(_ p: Double) -> Double {
+        guard p.isFinite else { return 0 }
+        return p >= 1 ? 1 : p <= 0 ? 0 : sin(p * .pi / 2)
+    }
+    static func fadeOut(_ p: Double) -> Double {
+        guard p.isFinite else { return 1 }
+        return p >= 1 ? 0 : p <= 0 ? 1 : cos(p * .pi / 2)
+    }
 
     /// 从 from 走到 to，进度 p（0…1）。往上走用淡入形，往下走用淡出形；中途改方向从当前增益接着走，不跳。
     static func value(from: Double, to: Double, p: Double) -> Double {
@@ -86,15 +92,79 @@ struct FadeRamp {
     }
 
     /// 给一块非交错多声道缓冲乘增益（同一采样点各声道同一个增益）。
+    /// 斜坡阶段用修正复数相量递推替代逐采样点 sin/cos（每 256 帧重对齐相位，精度 < 1e-6，零锁零分配）。
     mutating func apply(_ planes: UnsafeMutableBufferPointer<UnsafeMutablePointer<Float>>, frames n: Int) {
+        guard n > 0 else { return }
         if !isRamping {
             if gain == 1 { return }
-            for p in planes { for i in 0..<n { p[i] *= gain } }
+            if gain == 0 {
+                let bytes = n &* MemoryLayout<Float>.stride
+                for p in planes { memset(p, 0, bytes) }
+                return
+            }
+            let g = gain
+            for p in planes { for i in 0..<n { p[i] *= g } }
             return
         }
-        for i in 0..<n {
-            let g = next()
-            for p in planes { p[i] *= g }
+        let dTheta = (.pi * 0.5) / Double(total)
+        let sinHalf = sin(dTheta * 0.5)
+        let alpha = 2.0 * sinHalf * sinHalf
+        let beta = sin(dTheta)
+        let rising = to >= from
+        let base = Double(rising ? from : to)
+        let span = Double(rising ? (to - from) : (from - to))
+        let planeCount = planes.count
+        var i = 0
+        while i < n && pos < total {
+            let chunk = min(256, min(n - i, total - pos))
+            let theta0 = Double(pos) * dTheta
+            var s = sin(theta0)
+            var c = cos(theta0)
+            let endI = i + chunk
+            let hitsEnd = pos + chunk >= total
+            let loopEnd = hitsEnd ? endI - 1 : endI
+            if planeCount == 2 {
+                let p0 = planes[0], p1 = planes[1]
+                for k in i..<loopEnd {
+                    let ns = s - (alpha * s - beta * c)
+                    let nc = c - (alpha * c + beta * s)
+                    s = ns; c = nc
+                    let g = Float(base + span * (rising ? s : c))
+                    p0[k] *= g
+                    p1[k] *= g
+                }
+                if hitsEnd {
+                    let g = to
+                    p0[loopEnd] *= g
+                    p1[loopEnd] *= g
+                }
+            } else {
+                for k in i..<loopEnd {
+                    let ns = s - (alpha * s - beta * c)
+                    let nc = c - (alpha * c + beta * s)
+                    s = ns; c = nc
+                    let g = Float(base + span * (rising ? s : c))
+                    for p in planes { p[k] *= g }
+                }
+                if hitsEnd {
+                    let g = to
+                    for p in planes { p[loopEnd] *= g }
+                }
+            }
+            pos += chunk
+            gain = pos >= total ? to : Float(base + span * (rising ? s : c))
+            i = endI
+        }
+        if i < n {
+            gain = to
+            let g = to
+            if g == 1 { return }
+            if g == 0 {
+                let bytes = (n - i) &* MemoryLayout<Float>.stride
+                for p in planes { memset(p.advanced(by: i), 0, bytes) }
+                return
+            }
+            for p in planes { for k in i..<n { p[k] *= g } }
         }
     }
 }

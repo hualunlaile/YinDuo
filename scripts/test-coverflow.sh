@@ -27,10 +27,10 @@ func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 0.0001 }
 var n = 0
 func check(_ ok: Bool, _ msg: String) { precondition(ok, msg); n += 1 }
 
-// 样式
-check(FoldCoverStyle.allCases.map(\\.name) == ["完整封面", "铺满裁剪", "封面流", "完全虚化"], "样式顺序：封面流排在铺满裁剪后面")
-check(FoldCoverStyle(rawValue: "blur") == .blur && FoldCoverStyle(rawValue: "flow") == .flow, "旧存档 rawValue 不变")
-check(FoldCoverStyle.allCases.filter(\\.castsReflection) == [.whole, .fill, .flow], "只有封面类样式投倒影")
+// 样式（仅保留封面流；旧存档值自动落到封面流）
+check(FoldCoverStyle.allCases.map(\\.name) == ["封面流"], "样式只保留封面流")
+check(FoldCoverStyle(rawValue: "flow") == .flow && FoldCoverStyle(rawValue: "blur") == nil, "仅 flow 有效，旧值回退默认")
+check(FoldCoverStyle.allCases.filter(\\.castsReflection) == [.flow], "封面流投倒影")
 
 // 可见窗口
 check(CoverFlowRules.window(center: 5, count: 20, reach: 3) == 2..<9, "中间左右各 reach 张")
@@ -76,15 +76,10 @@ check(CoverFlowRules.spreadFlip(1) > 0.6 && CoverFlowRules.spreadFlip(1) < 0.8, 
 
 // 倒影落点
 let upper = CGSize(width: 400, height: 420)
-check(CoverFlowRules.coverRect(style: .blur, upper: upper, flow: nil) == nil, "完全虚化不投倒影")
-let whole = CoverFlowRules.coverRect(style: .whole, upper: upper, flow: nil)!
-check(whole.width == 364 && whole.midX == 200 && whole.midY == 210, "完整封面：居中、扣掉羽化")
-let fill = CoverFlowRules.coverRect(style: .fill, upper: upper, flow: nil)!
-check(fill.width == 420 && fill.midX == 200 && fill.midY == 210, "铺满裁剪：长边正方形居中")
 let flow = CoverFlowRules.coverRect(style: .flow, upper: upper, flow: (CGPoint(x: 200, y: 150), 180))!
 check(flow == CGRect(x: 110, y: 60, width: 180, height: 180), "封面流：中间那张")
 check(CoverFlowRules.coverRect(style: .flow, upper: upper, flow: nil) == nil, "封面流还没排好不投")
-check(CoverFlowRules.coverRect(style: .whole, upper: .zero, flow: nil) == nil, "没有上半屏不投")
+check(CoverFlowRules.coverRect(style: .flow, upper: .zero, flow: (CGPoint(x: 200, y: 150), 180)) == nil, "没有上半屏不投")
 // 两态切换：上半屏横着拖 = 进浏览态 / 浏览；竖着拖只有浏览态在中间那张上往下才算
 typealias M = FoldFlowModeRules
 check(M.intent(phase: .playing, horizontal: true, down: false, inFlow: true, onCenter: false) == .enterBrowse, "播放态左右滑 = 进浏览态")

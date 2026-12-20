@@ -199,7 +199,6 @@ need Cores/YinDuo/YinDuoPanel.swift 'AggOfflineNote(state: state)'              
 need Cores/YinDuo/Aggregate/AggSearchPage.swift 'AggOfflineNote(state: state)'
 need Cores/YinDuo/YinDuoQueuePage.swift 'AggOfflineNote(state: offline.state(s))'           # 待播
 need Cores/YinDuo/Aggregate/AggMinePage.swift 'signOutAndPurge(p)'                            # 退出入口统一
-need Cores/YinDuo/PanelTabs.swift 'signOutAndPurge("qishui")'
 grep -q 'add(song.provider, song, 0)' Cores/YinDuo/Aggregate/AggSourceSheet.swift && { echo "✗ 又回到无条件本家兜底"; fail=1; }
 [ $fail = 0 ] || exit 1
-echo "退出平台后跳歌：接线检查 14 项通过"
+echo "退出平台后跳歌：接线检查 13 项通过"

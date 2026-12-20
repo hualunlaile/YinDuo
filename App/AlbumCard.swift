@@ -13,12 +13,8 @@ struct AlbumCard: View {
     // 上、左同时内移，半径也减去同一个值，封面左上角与胶囊共用视觉圆心。
     private var coverCornerRadius: CGFloat { min(coverSize / 2, max(0, dockCornerRadius - coverInset)) }
 
-    /// 多平台聚合界面开关（默认开）；关掉回旧版。
-    @AppStorage("aggUI") private var aggUI = true
-
     var body: some View {
         let info = player.info
-        return
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 14) {
                 CoverThumb(url: info?.albumCover ?? player.cover, size: coverSize, cornerRadius: coverCornerRadius)
@@ -32,7 +28,7 @@ struct AlbumCard: View {
                     if let n = info?.albumTrackCount, n > 0 { meta("曲目", "共 \(n) 首") }
                     if let g = info?.genre.nonEmpty { meta("流派", g) }
                     if let q = info?.bestQuality.nonEmpty { meta("最高", q) }
-                    if aggUI { CoreSlots.albumSourceEntry(player) }   // 「当前来源 ›」+ 换源面板（聚合④ AggSourceSheet.swift）
+                    CoreSlots.albumSourceEntry(player)   // 「当前来源 ›」+ 换源面板（聚合④ AggSourceSheet.swift）
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: coverSize)
@@ -90,61 +86,6 @@ struct AlbumCard: View {
 
 extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
-}
-
-/// 胶囊上的小心形：收藏当前这首（同步到已登录各家），已收藏 = 粉色实心。
-struct LikeHeart: View {
-    @ObservedObject var player: SongPlayer
-    var size: CGFloat = 15
-    var body: some View {
-        Button { player.toggleLike() } label: {
-            Image(systemName: player.liked ? "heart.fill" : "heart")
-                .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(player.liked ? .pink : .white.opacity(0.85))
-                .contentTransition(.symbolEffect(.replace))
-                .frame(width: size + 16, height: size + 12)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(player.liked ? "取消收藏" : "收藏")
-    }
-}
-
-/// 歌词页右侧竖排：收藏 / 评论 / 分享，图标下面带数字（汽水的竖排习惯）。
-struct SongActionColumn: View {
-    @ObservedObject var player: SongPlayer
-    var body: some View {
-        let info = player.info
-        VStack(spacing: 14) {
-            Button { player.toggleLike() } label: {
-                cell(player.liked ? "heart.fill" : "heart", tint: player.liked ? .pink : .white, n: info?.likeCount)
-            }
-            .buttonStyle(.plain).accessibilityLabel(player.liked ? "取消收藏" : "收藏")
-            Button { SongMenuCenter.shared.commentsOpen = true } label: {
-                cell("text.bubble", tint: .white, n: info?.commentCount)
-            }
-            .buttonStyle(.plain).accessibilityLabel("评论")
-            .tourTarget(.comment)
-            if let url = info?.shareURL {
-                ShareLink(item: url, subject: Text(player.title), message: Text("\(player.title) - \(player.artist)")) {
-                    cell("arrowshape.turn.up.right", tint: .white, n: info?.shareCount)
-                }
-                .buttonStyle(.plain).accessibilityLabel("分享")
-            }
-        }
-        .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
-    }
-
-    private func cell(_ icon: String, tint: Color, n: Int?) -> some View {
-        VStack(spacing: 3) {
-            Image(systemName: icon).font(.system(size: 22, weight: .semibold)).foregroundStyle(tint)
-                .contentTransition(.symbolEffect(.replace))
-            Text(n.map { $0 > 0 ? NowCapsule.short($0) : "" } ?? "")
-                .font(.system(size: 10, weight: .semibold).monospacedDigit()).foregroundStyle(.white.opacity(0.8))
-        }
-        .frame(width: 44)
-        .contentShape(Rectangle())
-    }
 }
 
 /// 胶囊上方的拉条：一小截液态玻璃（白芯描一道，浅底上也看得见）。

@@ -73,6 +73,29 @@ public final class PondRenderer {
     private var fishMaterialReady: [String: FishMaterial.Result] = [:]
     private var fishMaterialFlat: MTLTexture?
 
+    // 帧内复用缓冲（消除每帧 filter / map / sorted / RenderPassDescriptor 堆分配）
+    private var splashScratch: [SimDrop] = []
+    private var fishScratch: [(FishGPU, MTLTexture, MTLTexture?)] = []
+    private var partScratch: [PartGPU] = []
+    private let causticPassDesc: MTLRenderPassDescriptor = {
+        let d = MTLRenderPassDescriptor()
+        d.colorAttachments[0].loadAction = .dontCare
+        d.colorAttachments[0].storeAction = .store
+        return d
+    }()
+    private let underPassDesc: MTLRenderPassDescriptor = {
+        let d = MTLRenderPassDescriptor()
+        d.colorAttachments[0].loadAction = .dontCare
+        d.colorAttachments[0].storeAction = .store
+        return d
+    }()
+    private let surfacePassDesc: MTLRenderPassDescriptor = {
+        let d = MTLRenderPassDescriptor()
+        d.colorAttachments[0].loadAction = .dontCare
+        d.colorAttachments[0].storeAction = .store
+        return d
+    }()
+
     /// 模拟网格单元（点）。越小越细腻，越耗 GPU。
     public var cellSize: Float = 4
     /// 省电：水面坡度/曲率按模拟格预算一次（池底和水面不再逐像素算噪声）
@@ -329,36 +352,38 @@ public final class PondRenderer {
         var steps = Int(simAccumulator)
         simAccumulator -= Double(steps)
         steps = min(steps, 3)
-        var splashes = scene.pendingSplashes.map { sp -> SimDrop in
-            SimDrop(pos: sp.position / cellSize, radius: max(sp.radius / cellSize, 1.5), strength: sp.strength)
+        splashScratch.removeAll(keepingCapacity: true)
+        let invCell = 1 / cellSize
+        for sp in scene.pendingSplashes.prefix(32) {
+            splashScratch.append(SimDrop(pos: sp.position * invCell, radius: max(sp.radius * invCell, 1.5), strength: sp.strength))
         }
-        scene.pendingSplashes.removeAll()
-        if steps == 0 && !splashes.isEmpty { steps = 1 }
+        scene.pendingSplashes.removeAll(keepingCapacity: true)
+        if steps == 0 && !splashScratch.isEmpty { steps = 1 }
         if let enc = cb.makeComputeCommandEncoder() {
             enc.setComputePipelineState(simPipeline)
             let w = simTextures[0].width, h = simTextures[0].height
             let tg = MTLSize(width: 16, height: 16, depth: 1)
             let grid = MTLSize(width: (w + 15) / 16, height: (h + 15) / 16, depth: 1)
+            var dummy = SimDrop(pos: .zero, radius: 0, strength: 0)
             for i in 0..<steps {
                 let src = simTextures[simIndex], dst = simTextures[1 - simIndex]
                 enc.setTexture(src, index: 0)
                 enc.setTexture(dst, index: 1)
-                let batch = i == 0 ? Array(splashes.prefix(32)) : []
+                let dropCount = i == 0 ? splashScratch.count : 0
                 // 音乐停了：1–2 秒内加大阻尼把节拍涟漪收平（waveCalm 0…1）
                 let damping = theme.damping - (theme.damping - 0.95) * scene.waveCalm
-                var params = SimParams(count: UInt32(batch.count), damping: damping, pad: .zero)
+                var params = SimParams(count: UInt32(dropCount), damping: damping, pad: .zero)
                 enc.setBytes(&params, length: MemoryLayout<SimParams>.stride, index: 0)
-                var dummy = SimDrop(pos: .zero, radius: 0, strength: 0)
-                if batch.isEmpty {
+                if dropCount == 0 {
                     enc.setBytes(&dummy, length: MemoryLayout<SimDrop>.stride, index: 1)
                 } else {
-                    batch.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
+                    splashScratch.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
                 }
                 enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
                 simIndex = 1 - simIndex
             }
             enc.endEncoding()
-            splashes.removeAll()
+            splashScratch.removeAll(keepingCapacity: true)
         }
         let height = simTextures[simIndex]
 
@@ -421,11 +446,8 @@ public final class PondRenderer {
                 d.storageMode = .private
                 causticTexture = device.makeTexture(descriptor: d)
             }
-            let cp = MTLRenderPassDescriptor()
-            cp.colorAttachments[0].texture = causticTexture
-            cp.colorAttachments[0].loadAction = .dontCare
-            cp.colorAttachments[0].storeAction = .store
-            if causticTexture != nil, let enc = cb.makeRenderCommandEncoder(descriptor: cp) {
+            causticPassDesc.colorAttachments[0].texture = causticTexture
+            if causticTexture != nil, let enc = cb.makeRenderCommandEncoder(descriptor: causticPassDesc) {
                 enc.setRenderPipelineState(causticPipeline)
                 enc.setFragmentTexture(field, index: 0)
                 enc.setFragmentBytes(&u, length: MemoryLayout<PondUniforms>.stride, index: 0)
@@ -433,14 +455,12 @@ public final class PondRenderer {
                 enc.endEncoding()
                 caus = causticTexture
             }
+            causticPassDesc.colorAttachments[0].texture = nil
         }
 
         // 2. 水下：池底+焦散、鱼影、鱼、沉下去的字
-        let rp = MTLRenderPassDescriptor()
-        rp.colorAttachments[0].texture = under
-        rp.colorAttachments[0].loadAction = .dontCare
-        rp.colorAttachments[0].storeAction = .store
-        if let enc = cb.makeRenderCommandEncoder(descriptor: rp) {
+        underPassDesc.colorAttachments[0].texture = under
+        if let enc = cb.makeRenderCommandEncoder(descriptor: underPassDesc) {
             if let caus {
                 enc.setRenderPipelineState(bedLitePipeline)
                 enc.setFragmentTexture(bed, index: 0)
@@ -457,46 +477,47 @@ public final class PondRenderer {
             enc.setFragmentBytes(&u, length: MemoryLayout<PondUniforms>.stride, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
+            let normLight = simd_normalize(theme.lightDirection)
             // 刚入水的字在池底投影
-            drawGlyphs(scene.glyphs.filter { $0.phase == .sinking && $0.depth < 0.35 },
-                       shadow: true, enc: enc, u: &u, theme: theme)
-
+            drawGlyphs(scene.glyphs, shadow: true, lightDir: normLight, enc: enc, u: &u) { $0.phase == .sinking && $0.depth < 0.35 }
             // 沉下去的字在鱼下面（更深）
-            drawGlyphs(scene.glyphs.filter { $0.phase == .sinking && $0.depth > 0.5 },
-                       shadow: false, enc: enc, u: &u, theme: theme)
-            let fish = scene.school.compactMap { a -> (FishGPU, MTLTexture, MTLTexture?)? in
-                guard let (tex, aspect) = fishTexture(a.species) else { return nil }
-                return (fishGPU(a, aspect: aspect, size: s, theme: theme), tex, fishSheen ? fishMaterial(a.species) : nil)
+            drawGlyphs(scene.glyphs, shadow: false, lightDir: normLight, enc: enc, u: &u) { $0.phase == .sinking && $0.depth > 0.5 }
+
+            fishScratch.removeAll(keepingCapacity: true)
+            for a in scene.school {
+                guard let (tex, aspect) = fishTexture(a.species) else { continue }
+                fishScratch.append((fishGPU(a, aspect: aspect, size: s, theme: theme, lightDir: normLight),
+                                    tex, fishSheen ? fishMaterial(a.species) : nil))
             }
             let verts = (fishSegments + 1) * 2
             enc.setRenderPipelineState(fishShadowPipeline)
             enc.setVertexBytes(&u, length: MemoryLayout<PondUniforms>.stride, index: 0)
-            for (var inst, tex, _) in fish {
+            for idx in fishScratch.indices {
+                var inst = fishScratch[idx].0
                 enc.setVertexBytes(&inst, length: MemoryLayout<FishGPU>.stride, index: 1)
-                enc.setFragmentTexture(tex, index: 0)
+                enc.setFragmentTexture(fishScratch[idx].1, index: 0)
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: verts)
             }
+            fishScratch.sort { $0.0.b.x > $1.0.b.x }
             enc.setRenderPipelineState(fishPipeline)
             enc.setFragmentBytes(&u, length: MemoryLayout<PondUniforms>.stride, index: 0)
             enc.setFragmentTexture(caus ?? placeholder, index: 1)
-            for (var inst, tex, mat) in fish.sorted(by: { $0.0.b.x > $1.0.b.x }) {
+            for idx in fishScratch.indices {
+                var inst = fishScratch[idx].0
                 enc.setVertexBytes(&inst, length: MemoryLayout<FishGPU>.stride, index: 1)
-                enc.setFragmentTexture(tex, index: 0)
-                enc.setFragmentTexture(mat ?? placeholder, index: 2)
+                enc.setFragmentTexture(fishScratch[idx].1, index: 0)
+                enc.setFragmentTexture(fishScratch[idx].2 ?? placeholder, index: 2)
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: verts)
             }
-            drawGlyphs(scene.glyphs.filter { ($0.phase == .sinking && $0.depth <= 0.5) || $0.phase == .eaten },
-                       shadow: false, enc: enc, u: &u, theme: theme)
-            drawParticles(scene.particles.filter { $0.kind == .bubble }, enc: enc, u: &u)
+            drawGlyphs(scene.glyphs, shadow: false, lightDir: normLight, enc: enc, u: &u) { ($0.phase == .sinking && $0.depth <= 0.5) || $0.phase == .eaten }
+            drawParticles(scene.particles, kind: .bubble, enc: enc, u: &u)
             enc.endEncoding()
         }
+        underPassDesc.colorAttachments[0].texture = nil
 
         // 3. 水面：折射合成 + 水面上的字
-        let sp = MTLRenderPassDescriptor()
-        sp.colorAttachments[0].texture = target
-        sp.colorAttachments[0].loadAction = .dontCare
-        sp.colorAttachments[0].storeAction = .store
-        if let enc = cb.makeRenderCommandEncoder(descriptor: sp) {
+        surfacePassDesc.colorAttachments[0].texture = target
+        if let enc = cb.makeRenderCommandEncoder(descriptor: surfacePassDesc) {
             enc.setRenderPipelineState(surfacePipeline)
             enc.setFragmentTexture(under, index: 0)
             enc.setFragmentTexture(height, index: 1)
@@ -505,23 +526,27 @@ public final class PondRenderer {
             enc.setFragmentTexture(reflTex ?? placeholder, index: 4)
             enc.setFragmentBytes(&u, length: MemoryLayout<PondUniforms>.stride, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            drawParticles(scene.particles.filter { $0.kind == .foam }, enc: enc, u: &u)
-            drawParticles(scene.particles.filter { $0.kind == .droplet }, enc: enc, u: &u)
+            drawParticles(scene.particles, kind: .foam, enc: enc, u: &u)
+            drawParticles(scene.particles, kind: .droplet, enc: enc, u: &u)
             enc.endEncoding()
         }
+        surfacePassDesc.colorAttachments[0].texture = nil
     }
 
     public func makeCommandBuffer() -> MTLCommandBuffer? { queue.makeCommandBuffer() }
 
-    private func drawGlyphs(_ glyphs: [FloatingGlyph], shadow: Bool, enc: MTLRenderCommandEncoder,
-                            u: inout PondUniforms, theme: PondTheme) {
-        guard !glyphs.isEmpty else { return }
-        enc.setRenderPipelineState(glyphPipeline)
-        enc.setVertexBytes(&u, length: MemoryLayout<PondUniforms>.stride, index: 0)
-        enc.setFragmentBytes(&u, length: MemoryLayout<PondUniforms>.stride, index: 0)
-        let L = simd_normalize(theme.lightDirection)
-        for g in glyphs where g.alpha > 0.01 {
+    private func drawGlyphs(_ glyphs: [FloatingGlyph], shadow: Bool, lightDir L: SIMD3<Float>,
+                            enc: MTLRenderCommandEncoder, u: inout PondUniforms,
+                            where predicate: (FloatingGlyph) -> Bool) {
+        var bound = false
+        for g in glyphs where g.alpha > 0.01 && predicate(g) {
             guard let tex = glyphCache.texture(for: g.text, fontSize: g.fontSize, font: g.font, device: device, queue: queue) else { continue }
+            if !bound {
+                bound = true
+                enc.setRenderPipelineState(glyphPipeline)
+                enc.setVertexBytes(&u, length: MemoryLayout<PondUniforms>.stride, index: 0)
+                enc.setFragmentBytes(&u, length: MemoryLayout<PondUniforms>.stride, index: 0)
+            }
             let bucket = Float(max(8, (Int(g.fontSize) + 3) / 4 * 4))
             let k = g.fontSize / bucket
             let w = Float(tex.width) / GlyphAtlas.scale * g.scale * k
@@ -546,35 +571,37 @@ public final class PondRenderer {
 
     private let fishSegments = 40
 
-    private func drawParticles(_ ps: [Particle], enc: MTLRenderCommandEncoder, u: inout PondUniforms) {
-        guard !ps.isEmpty else { return }
-        var data = ps.map { p in
-            PartGPU(a: [p.position.x, p.position.y, p.radius, Float(p.kind.rawValue)],
-                    b: [min(p.age / max(p.life, 1e-3), 1), p.z, p.seed, 0])
+    private func drawParticles(_ ps: [Particle], kind: Particle.Kind, enc: MTLRenderCommandEncoder, u: inout PondUniforms) {
+        partScratch.removeAll(keepingCapacity: true)
+        for p in ps where p.kind == kind {
+            partScratch.append(PartGPU(a: [p.position.x, p.position.y, p.radius, Float(p.kind.rawValue)],
+                                       b: [min(p.age / max(p.life, 1e-3), 1), p.z, p.seed, 0]))
         }
+        guard !partScratch.isEmpty else { return }
         enc.setRenderPipelineState(particlePipeline)
         enc.setVertexBytes(&u, length: MemoryLayout<PondUniforms>.stride, index: 0)
         enc.setFragmentBytes(&u, length: MemoryLayout<PondUniforms>.stride, index: 0)
         enc.setFragmentTexture(skyTexture ?? placeholder, index: 0)
-        let bytes = data.count * MemoryLayout<PartGPU>.stride
+        let bytes = partScratch.count * MemoryLayout<PartGPU>.stride
         if bytes <= 4096 {
-            enc.setVertexBytes(&data, length: bytes, index: 1)
-        } else if let buf = device.makeBuffer(bytes: &data, length: bytes, options: .storageModeShared) {
+            partScratch.withUnsafeBytes { enc.setVertexBytes($0.baseAddress!, length: bytes, index: 1) }
+        } else if let buf = partScratch.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: bytes, options: .storageModeShared) }) {
+            // 超过 128 个粒子的突发峰值：每绘制独占一份 MTLBuffer，避免同帧多 Pass 覆写及双/三缓冲跨帧 CPU-GPU 竞态
             enc.setVertexBuffer(buf, offset: 0, index: 1)
+        } else {
+            return
         }
-        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: data.count)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: partScratch.count)
     }
 
-    private func fishGPU(_ a: FishAgent, aspect: Float, size: SIMD2<Float>, theme: PondTheme) -> FishGPU {
+    private func fishGPU(_ a: FishAgent, aspect: Float, size: SIMD2<Float>, theme: PondTheme, lightDir: SIMD3<Float>) -> FishGPU {
         let L = a.length(in: size)
         let depth = a.depth
-        let lightDir = simd_normalize(theme.lightDirection)
         // 离池底越高（越浅），影子离鱼越远
         let lift = (1 - depth) * theme.fishDepth
         let shadowOffset = SIMD2(-lightDir.x, -lightDir.y) * L * (0.05 + 0.22 * lift) + SIMD2(0, L * 0.06 * lift)
         let mid = a.spine[FishAgent.nodes / 2]
         let alpha = min(1, max(0, edgeFade(mid, size: size, margin: L * 0.4)))
-        let spine = a.renderSpine(in: size)
         var g = FishGPU()
         g.a = [L, L * aspect, a.species.headRight ? 1 : -1, alpha]
         g.b = [depth, a.gulp, shadowOffset.x, shadowOffset.y]
@@ -585,7 +612,7 @@ public final class PondRenderer {
         g.c = [bank, rest, a.wanderSeed, 0]
         withUnsafeMutableBytes(of: &g.spine) { raw in
             let p = raw.bindMemory(to: SIMD2<Float>.self)
-            for i in 0..<FishAgent.nodes { p[i] = spine[i] }
+            a.writeRenderSpine(in: size, into: p)
         }
         return g
     }
@@ -682,9 +709,16 @@ struct GlyphInst { var a: SIMD4<Float>; var b: SIMD4<Float>; var color: SIMD4<Fl
 // MARK: - 字形纹理
 
 /// 每个字一张小纹理（带 mipmap，沉底时用 mip 偏移做模糊）。
+/// 双世代淘汰（活跃页 256 + 保留页 256）：避免满 400 条时全清导致整屏字同时重建卡顿。
 struct GlyphAtlas {
     static let scale: Float = 2.5
-    private var cache: [String: MTLTexture] = [:]
+    private struct Key: Hashable {
+        let text: String
+        let bucket: Int
+        let font: String
+    }
+    private var active: [Key: MTLTexture] = [:]
+    private var previous: [Key: MTLTexture] = [:]
     var fontName = "PingFangSC-Semibold"
 
     mutating func texture(for text: String, fontSize: Float, font fontOverride: String? = nil,
@@ -692,8 +726,13 @@ struct GlyphAtlas {
         let name = fontOverride ?? fontName
         // 字号按 4pt 分档，避免每个字号都建一张纹理
         let bucket = max(8, (Int(fontSize) + 3) / 4 * 4)
-        let key = "\(text)#\(bucket)#\(name)"
-        if let t = cache[key] { return t }
+        let key = Key(text: text, bucket: bucket, font: name)
+        if let t = active[key] { return t }
+        if let t = previous[key] {
+            if active.count >= 256 { previous = active; active.removeAll(keepingCapacity: true) }
+            active[key] = t
+            return t
+        }
         let px = CGFloat(Float(bucket) * Self.scale)
         let font = CTFontCreateWithName(name as CFString, px, nil)
         let attr = NSAttributedString(string: text, attributes: [
@@ -727,8 +766,11 @@ struct GlyphAtlas {
             blit.endEncoding()
             cb.commit()
         }
-        if cache.count > 400 { cache.removeAll() }
-        cache[key] = tex
+        if active.count >= 256 {
+            previous = active
+            active.removeAll(keepingCapacity: true)
+        }
+        active[key] = tex
         return tex
     }
 }

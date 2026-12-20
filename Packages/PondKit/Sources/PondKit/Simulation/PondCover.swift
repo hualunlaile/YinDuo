@@ -147,9 +147,11 @@ public final class PondCoverAnimator {
     }
     private var captionTarget: Float { captionShown ? 1 : 0 }
 
+    private var progressTarget: Float { (wantShown && image != nil) ? 1 : 0 }
+
     /// 动画中（渲染器据此保持满帧）
     public var animating: Bool {
-        pending != nil || (wantShown && image != nil && progress < 1) || (!wantShown && progress > 0)
+        pending != nil || progress != progressTarget
             || gliding || (progress > 0 && captionFade != captionTarget)
     }
 
@@ -158,7 +160,8 @@ public final class PondCoverAnimator {
 
     /// 推进一帧；返回 true = 这一帧刚落到池底（渲染器在落点激起一圈涟漪）
     @discardableResult
-    func step(dt: Float) -> Bool {
+    func step(dt rawDt: Float) -> Bool {
+        let dt = min(max(rawDt, 0), 1.0 / 20.0)
         var hit = false
         if pending != nil {
             progress = max(0, progress - dt / Self.swapTime)
@@ -281,11 +284,12 @@ public final class PondReflection {
     var currentKey: String { key }
     var hasPendingSwap: Bool { pending != nil }
 
-    public var animating: Bool {
-        pending != nil || (wantShown && image != nil && alpha < 1) || (!wantShown && alpha > 0)
-    }
+    private var alphaTarget: Float { (wantShown && image != nil) ? 1 : 0 }
 
-    func step(dt: Float) {
+    public var animating: Bool { pending != nil || alpha != alphaTarget }
+
+    func step(dt rawDt: Float) {
+        let dt = min(max(rawDt, 0), 1.0 / 20.0)
         if pending != nil {
             alpha = max(0, alpha - dt / (Self.fadeTime * 0.6))
             if alpha <= 0, let (img, k) = pending { image = img; key = k; pending = nil }

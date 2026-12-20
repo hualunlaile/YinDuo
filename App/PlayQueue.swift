@@ -11,11 +11,12 @@ enum PlayQueueEdit {
 
     /// 插到当前这首后面；队列里已有就先挪走（不出重复）。空队列 = 只有它、index 0。
     static func playNext<T>(_ item: T, in s: State<T>) -> State<T> {
-        guard s.items.indices.contains(s.index) else { return State(items: [item], index: 0) }
-        let current = s.items[s.index].id
-        if current == item.id { return s }
+        guard !s.items.isEmpty else { return State(items: [item], index: 0) }
+        let safeIdx = min(max(0, s.index), s.items.count - 1)
+        let current = s.items[safeIdx].id
+        if current == item.id { return State(items: s.items, index: safeIdx) }
         var items = s.items.filter { $0.id != item.id }
-        let at = (items.firstIndex { $0.id == current } ?? 0)
+        let at = items.firstIndex { $0.id == current } ?? 0
         items.insert(item, at: at + 1)
         return State(items: items, index: at)
     }
@@ -30,11 +31,12 @@ enum PlayQueueEdit {
 
     /// 同 SwiftUI onMove(fromOffsets:toOffset:)；正在放的那首跟着挪。
     static func move<T>(_ source: [Int], to destination: Int, in s: State<T>) -> State<T> {
-        let picked = source.filter(s.items.indices.contains).sorted()
-        guard !picked.isEmpty, (0...s.items.count).contains(destination) else { return s }
+        let pickedSet = Set(source.filter(s.items.indices.contains))
+        guard !pickedSet.isEmpty, (0...s.items.count).contains(destination) else { return s }
+        let picked = pickedSet.sorted()
         let currentID = s.items.indices.contains(s.index) ? s.items[s.index].id : nil
         let moving = picked.map { s.items[$0] }
-        var rest = s.items.enumerated().filter { !picked.contains($0.offset) }.map(\.element)
+        var rest = s.items.enumerated().filter { !pickedSet.contains($0.offset) }.map(\.element)
         let at = destination - picked.filter { $0 < destination }.count
         rest.insert(contentsOf: moving, at: max(0, min(rest.count, at)))
         let index = currentID.flatMap { id in rest.firstIndex { $0.id == id } } ?? s.index

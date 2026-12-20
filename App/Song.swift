@@ -38,87 +38,261 @@ struct LyricWord {
 }
 
 /// 逐字歌词（YRC）：每行 `[行起ms,行长ms](字起ms,字长ms,0)字…`，毫秒都是绝对时间。
+/// 手写 UTF-8 字节扫描器：零 NSRegularExpression 编译开销，且正确保留正文中的左括号（如 `(男声)`、`(feat. X)`）。
 enum YRC {
-    static func parse(_ src: String) -> [LyricLine] {
-        let head = try! NSRegularExpression(pattern: #"^\[(\d+),(\d+)\]"#)
-        let word = try! NSRegularExpression(pattern: #"\((\d+),(\d+),\d+\)([^(]*)"#)
-        var rows: [(Double, Double, [LyricWord])] = []
-        for raw in src.split(whereSeparator: \.isNewline) {
-            let line = String(raw)
-            let ns = line as NSString
-            guard let h = head.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { continue }
-            let ls = (Double(ns.substring(with: h.range(at: 1))) ?? 0) / 1000
-            let ld = (Double(ns.substring(with: h.range(at: 2))) ?? 0) / 1000
-            let ws = word.matches(in: line, range: NSRange(location: h.range.length, length: ns.length - h.range.length)).map {
-                LyricWord(start: (Double(ns.substring(with: $0.range(at: 1))) ?? 0) / 1000,
-                          dur: (Double(ns.substring(with: $0.range(at: 2))) ?? 0) / 1000,
-                          text: ns.substring(with: $0.range(at: 3)))
-            }
-            let text = ws.map(\.text).joined().trimmingCharacters(in: .whitespaces)
-            guard !text.isEmpty else { continue }
-            rows.append((ls, ld, ws))
+    @inline(__always)
+    private static func parseUInt(_ b: UnsafeBufferPointer<UInt8>, _ i: inout Int, _ end: Int) -> Int? {
+        guard i < end, b[i] >= 48, b[i] <= 57 else { return nil }
+        var v = 0
+        while i < end {
+            let c = b[i]
+            guard c >= 48, c <= 57 else { break }
+            v = v &* 10 &+ Int(c &- 48)
+            i += 1
         }
+        return v
+    }
+
+    /// 尝试从 `i` 处解析 `(startMs,durMs,flag)` 词头；成功时推进 `i` 并返回 (startSec, durSec)，否则还原 `i` 返回 nil。
+    @inline(__always)
+    private static func parseWordHead(_ b: UnsafeBufferPointer<UInt8>, _ i: inout Int, _ end: Int) -> (Double, Double)? {
+        let saved = i
+        guard i < end, b[i] == 40 else { return nil } // '('
+        i += 1
+        guard let s = parseUInt(b, &i, end), i < end, b[i] == 44 else { i = saved; return nil } // ','
+        i += 1
+        guard let d = parseUInt(b, &i, end), i < end, b[i] == 44 else { i = saved; return nil } // ','
+        i += 1
+        guard parseUInt(b, &i, end) != nil, i < end, b[i] == 41 else { i = saved; return nil } // ')'
+        i += 1
+        return (Double(s) * 0.001, Double(d) * 0.001)
+    }
+
+    @inline(__always)
+    private static func decodeTrimmed(_ b: UnsafeBufferPointer<UInt8>, _ lo: Int, _ hi: Int) -> String {
+        guard lo < hi else { return "" }
+        return String(decoding: b[lo..<hi], as: UTF8.self)
+    }
+
+    static func parse(_ src: String) -> [LyricLine] {
+        guard !src.isEmpty else { return [] }
+        let bytes = Array(src.utf8)
+        var rows: [(Double, Double, [LyricWord], String)] = []
+        rows.reserveCapacity(64)
+
+        bytes.withUnsafeBufferPointer { b in
+            let n = b.count
+            var pos = 0
+            while pos < n {
+                // 找到当前行 [lineStart, lineEnd)
+                let lineStart = pos
+                while pos < n, b[pos] != 10, b[pos] != 13 { pos += 1 }
+                let lineEnd = pos
+                while pos < n, b[pos] == 10 || b[pos] == 13 { pos += 1 }
+                guard lineStart < lineEnd, b[lineStart] == 91 else { continue } // '['
+
+                var i = lineStart + 1
+                guard let lsMs = parseUInt(b, &i, lineEnd), i < lineEnd, b[i] == 44 else { continue }
+                i += 1
+                guard let ldMs = parseUInt(b, &i, lineEnd), i < lineEnd, b[i] == 93 else { continue } // ']'
+                i += 1
+
+                let ls = Double(lsMs) * 0.001
+                let ld = Double(ldMs) * 0.001
+                var ws: [LyricWord] = []
+                var fullBytes: [UInt8] = []
+                while i < lineEnd {
+                    // 定位下一个词头 `(start,dur,flag)`
+                    guard let (wsSec, wdSec) = parseWordHead(b, &i, lineEnd) else {
+                        i += 1
+                        continue
+                    }
+                    let textStart = i
+                    while i < lineEnd {
+                        if b[i] == 40 {
+                            var probe = i
+                            if parseWordHead(b, &probe, lineEnd) != nil { break }
+                        }
+                        i += 1
+                    }
+                    let textEnd = i
+                    let wordText = decodeTrimmed(b, textStart, textEnd)
+                    ws.append(LyricWord(start: wsSec, dur: wdSec, text: wordText))
+                    if textStart < textEnd { fullBytes.append(contentsOf: b[textStart..<textEnd]) }
+                }
+                guard !fullBytes.isEmpty else { continue }
+                let text = String(decoding: fullBytes, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+                guard !text.isEmpty else { continue }
+                rows.append((ls, ld, ws, text))
+            }
+        }
+        guard !rows.isEmpty else { return [] }
         rows.sort { $0.0 < $1.0 }
         var out: [LyricLine] = []
-        for (i, r) in rows.enumerated() {
+        out.reserveCapacity(rows.count)
+        for i in rows.indices {
+            let r = rows[i]
             let sungOut = max(r.0 + r.1, r.2.last.map { $0.start + $0.dur } ?? r.0)
             // 最后一个字唱完就落水；下一句紧接着开唱的话最晚在它开唱时让位
             var end = sungOut + 0.12
             if i + 1 < rows.count { end = min(end, max(r.0 + 0.3, rows[i + 1].0)) }
-            out.append(LyricLine(id: out.count, start: r.0, end: end,
-                                 text: r.2.map(\.text).joined().trimmingCharacters(in: .whitespaces), words: r.2))
+            out.append(LyricLine(id: out.count, start: r.0, end: max(r.0, end), text: r.3, words: r.2))
         }
         return out
     }
 }
 
 enum LRC {
+    @inline(__always)
+    private static func isASCIIWhitespace(_ c: UInt8) -> Bool { c == 32 || c == 9 }
+
+    /// 尝试在 `i` 处解析 `[mm:ss]` / `[mm:ss.xxx]` / `[mm:ss:xxx]`；成功推进 `i` 返回秒数。
+    @inline(__always)
+    private static func parseStamp(_ b: UnsafeBufferPointer<UInt8>, _ i: inout Int, _ end: Int) -> Double? {
+        let saved = i
+        guard i < end, b[i] == 91 else { return nil } // '['
+        i += 1
+        let mStart = i
+        var mins = 0
+        while i < end, b[i] >= 48, b[i] <= 57 { mins = mins &* 10 &+ Int(b[i] &- 48); i += 1 }
+        guard i > mStart, i < end, b[i] == 58 else { i = saved; return nil } // ':'
+        i += 1
+        let sStart = i
+        var secs = 0
+        while i < end, b[i] >= 48, b[i] <= 57 { secs = secs &* 10 &+ Int(b[i] &- 48); i += 1 }
+        guard i > sStart else { i = saved; return nil }
+        var frac = 0.0
+        if i < end, b[i] == 46 || b[i] == 58 { // '.' or ':'
+            i += 1
+            let fStart = i
+            var fVal = 0
+            var fDiv = 1.0
+            while i < end, b[i] >= 48, b[i] <= 57 {
+                if fDiv < 1e9 { fVal = fVal &* 10 &+ Int(b[i] &- 48); fDiv *= 10.0 }
+                i += 1
+            }
+            guard i > fStart else { i = saved; return nil }
+            frac = Double(fVal) / fDiv
+        }
+        guard i < end, b[i] == 93 else { i = saved; return nil } // ']'
+        i += 1
+        return Double(mins) * 60.0 + Double(secs) + frac
+    }
+
+    /// 尝试解析行首 `[offset:+300]`（毫秒，正数 = 提前）。
+    @inline(__always)
+    private static func parseOffset(_ b: UnsafeBufferPointer<UInt8>, _ lo: Int, _ hi: Int) -> Double? {
+        // 最短 "[offset:0]" = 10 字节
+        guard hi - lo >= 10, b[lo] == 91 else { return nil }
+        let tag: [UInt8] = [111, 102, 102, 115, 101, 116, 58] // "offset:"
+        for k in 0..<7 where b[lo + 1 + k] != tag[k] { return nil }
+        var i = lo + 8
+        while i < hi, isASCIIWhitespace(b[i]) { i += 1 }
+        var sign = 1.0
+        if i < hi, b[i] == 43 { i += 1 } else if i < hi, b[i] == 45 { sign = -1.0; i += 1 }
+        let dStart = i
+        var val = 0
+        while i < hi, b[i] >= 48, b[i] <= 57 { val = val &* 10 &+ Int(b[i] &- 48); i += 1 }
+        guard i > dStart else { return nil }
+        while i < hi, isASCIIWhitespace(b[i]) { i += 1 }
+        guard i < hi, b[i] == 93 else { return nil }
+        return sign * Double(val) * 0.001
+    }
+
     static func parse(_ src: String, duration: Double) -> [LyricLine] {
+        guard !src.isEmpty else { return [] }
+        let bytes = Array(src.utf8)
         var stamps: [(Double, String)] = []
-        // 一行可以有多个时间戳（副歌复用）：[00:12.30][01:40.10]歌词；[offset:+300] 整体偏移（毫秒，正数 = 提前）
-        let stampRE = try! NSRegularExpression(pattern: #"\[(\d+):(\d+(?:[.:]\d+)?)\]"#)
+        stamps.reserveCapacity(64)
         var offset = 0.0
-        if let m = src.range(of: #"\[offset:\s*([+-]?\d+)\s*\]"#, options: .regularExpression) {
-            offset = (Double(src[m].filter { "+-0123456789".contains($0) }) ?? 0) / 1000
-        }
-        for raw in src.split(whereSeparator: \.isNewline) {
-            var rest = String(raw).trimmingCharacters(in: .whitespaces)
+        var offsetFound = false
+
+        bytes.withUnsafeBufferPointer { b in
+            let n = b.count
+            // 先扫描是否含 [offset:...]（整篇通常只在开头几行）
+            var scan = 0
+            while scan < n, !offsetFound {
+                let ls = scan
+                while scan < n, b[scan] != 10, b[scan] != 13 { scan += 1 }
+                let le = scan
+                while scan < n, b[scan] == 10 || b[scan] == 13 { scan += 1 }
+                var j = ls
+                while j < le, isASCIIWhitespace(b[j]) { j += 1 }
+                if let off = parseOffset(b, j, le) { offset = off; offsetFound = true }
+            }
+
+            var pos = 0
             var times: [Double] = []
-            // 行首连续的时间戳逐个剥掉（每轮都是新 String，索引只在自己身上用）
-            while let m = stampRE.firstMatch(in: rest, range: NSRange(location: 0, length: (rest as NSString).length)),
-                  m.range.location == 0,
-                  let mm = Range(m.range(at: 1), in: rest), let ss = Range(m.range(at: 2), in: rest),
-                  let whole = Range(m.range, in: rest) {
-                let sec = Double(rest[ss].replacingOccurrences(of: ":", with: ".")) ?? 0
-                times.append((Double(rest[mm]) ?? 0) * 60 + sec - offset)
-                rest = String(rest[whole.upperBound...])
+            times.reserveCapacity(4)
+            while pos < n {
+                let ls = pos
+                while pos < n, b[pos] != 10, b[pos] != 13 { pos += 1 }
+                let le = pos
+                while pos < n, b[pos] == 10 || b[pos] == 13 { pos += 1 }
+                var i = ls
+                while i < le, isASCIIWhitespace(b[i]) { i += 1 }
+                guard i < le, b[i] == 91 else { continue }
+                times.removeAll(keepingCapacity: true)
+                while let t = parseStamp(b, &i, le) { times.append(t - offset) }
+                guard !times.isEmpty else { continue }
+                var tLo = i, tHi = le
+                while tLo < tHi, isASCIIWhitespace(b[tLo]) { tLo += 1 }
+                while tHi > tLo, isASCIIWhitespace(b[tHi - 1]) { tHi -= 1 }
+                let text = tLo < tHi ? String(decoding: b[tLo..<tHi], as: UTF8.self).trimmingCharacters(in: .whitespaces) : ""
+                for t in times { stamps.append((max(0, t), text)) }
             }
-            let text = rest.trimmingCharacters(in: .whitespaces)
-            for t in times { stamps.append((max(0, t), text)) }
         }
+        guard !stamps.isEmpty else { return [] }
         stamps.sort { $0.0 < $1.0 }
+        // O(N) 逆序预计算每条记录之后最近非空行的起始时间，替代原 O(N^2) 前瞻扫描
+        var nextNonEmpty = [Double?](repeating: nil, count: stamps.count)
+        var lastNonEmptyStart: Double? = nil
+        for i in stride(from: stamps.count - 1, through: 0, by: -1) {
+            nextNonEmpty[i] = lastNonEmptyStart
+            if !stamps[i].1.isEmpty { lastNonEmptyStart = stamps[i].0 }
+        }
         var out: [LyricLine] = []
-        for (i, s) in stamps.enumerated() where !s.1.isEmpty {
-            var end = i + 1 < stamps.count ? stamps[i + 1].0 : min(duration, s.0 + 6)
+        out.reserveCapacity(stamps.count)
+        for i in stamps.indices where !stamps[i].1.isEmpty {
+            let s = stamps[i]
+            let fallbackEnd = duration.isFinite && duration >= s.0 ? min(duration, s.0 + 6) : s.0 + 6
+            var end = i + 1 < stamps.count ? stamps[i + 1].0 : fallbackEnd
             // 下一句开唱前 1.2 秒这一行就开始坠落让位，下一句才能提前到位（不等唱完一半才换）
-            if let next = stamps[(i + 1)...].first(where: { !$0.1.isEmpty }) {
-                end = min(end, max(s.0 + 0.8, next.0 - 1.2))
+            if let nextStart = nextNonEmpty[i] {
+                end = min(end, max(s.0 + 0.8, nextStart - 1.2))
             }
-            out.append(LyricLine(id: out.count, start: s.0, end: end, text: s.1))
+            out.append(LyricLine(id: out.count, start: s.0, end: max(s.0, end), text: s.1))
         }
         return out
     }
 }
 
 /// 翻译对行：翻译是 LRC（时间戳已由核心对到原句上），每行挂到开唱时间最接近的原句上（±0.6 秒内）。
+/// 两个数组均按 start 升序，用 O(N + M) 双指针替代原 O(N * M) 嵌套 min(by:)，结果与并列平局规则严格一致。
 enum LyricTranslation {
     static func attach(_ translation: String, to lines: [LyricLine]) -> [LyricLine] {
         let rows = LRC.parse(translation, duration: .greatestFiniteMagnitude)
         guard !rows.isEmpty, !lines.isEmpty else { return lines }
         var out = lines
+        let n = out.count
+        var cursor = 0
         for row in rows {
-            guard let k = out.indices.min(by: { abs(out[$0].start - row.start) < abs(out[$1].start - row.start) }),
-                  abs(out[k].start - row.start) <= 0.6, out[k].translation == nil else { continue }
+            let t = row.start
+            // 推进游标直到 out[cursor].start >= t（或在末尾）
+            while cursor + 1 < n && out[cursor + 1].start < t { cursor += 1 }
+            // 最近候选一定在 cursor 或 cursor + 1（严格 < 时取较小下标，匹配 Swift min(by: <) 行为）
+            var k = cursor
+            var bestD = abs(out[k].start - t)
+            if cursor + 1 < n {
+                let d1 = abs(out[cursor + 1].start - t)
+                if d1 < bestD { k = cursor + 1; bestD = d1 }
+            }
+            // 同时间戳可能有多个相邻行，回退到首个与 bestD 相同的最左下标以严格对齐 min(by: <)
+            while k > 0 && abs(out[k - 1].start - t) <= bestD {
+                bestD = abs(out[k - 1].start - t)
+                k -= 1
+            }
+            guard bestD <= 0.6, out[k].translation == nil else { continue }
             out[k].translation = row.text
         }
         return out
@@ -205,6 +379,9 @@ final class SongPlayer: NSObject, ObservableObject {
     @Published private(set) var borrowKey: String?
     /// 起播头 5 秒角标先显示「QQ无会员」，之后变回实际在放的那家
     @Published private(set) var borrowFlash: String?
+    /// 定时清理令牌：防同名提示 / 借源闪标被旧定时器提前清掉。
+    private var borrowFlashGen: UInt64 = 0
+    private var noticeGen: UInt64 = 0
     /// 播放核心（音多核心 / 官方核心，编译期按 target 选）：取源、跳歌决策、推荐流、收藏、音效都走它。
     let core: MusicCore
     /// 当前装进播放器的那份音频（秒开缓存放够 10 秒时从它复制）。
@@ -243,9 +420,6 @@ final class SongPlayer: NSObject, ObservableObject {
         }
         engine.applyUserEQ(eqGains)
         updateRoute()
-        NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.updateRoute() }
-        }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
         try? AVAudioSession.sharedInstance().setActive(true)
         // 后台 / 锁屏：来电、闹钟、Siri 打断后自动接着放；拔耳机暂停（跟系统音乐一致）。
@@ -256,7 +430,10 @@ final class SongPlayer: NSObject, ObservableObject {
         }
         NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
             let reason = (n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init)
-            if reason == .oldDeviceUnavailable { Task { @MainActor in self?.pause() } }
+            Task { @MainActor in
+                self?.updateRoute()
+                if reason == .oldDeviceUnavailable { self?.pause() }
+            }
         }
         // 音频硬件变了（接蓝牙 / 采样率变）引擎会被系统停掉：重启并接着放。
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
@@ -562,11 +739,15 @@ final class SongPlayer: NSObject, ObservableObject {
                     // 借别家音源：胶囊先按实际原因显示本家状态 5 秒（如「网易云音乐无会员」），再显示借来的平台
                     borrowFlash = flash
                     borrowedNote = note
-                    Task { try? await Task.sleep(for: .seconds(5)); if current?.id == song.id, borrowFlash == flash { borrowFlash = nil } }
+                    borrowFlashGen &+= 1
+                    let fGen = borrowFlashGen
+                    Task { try? await Task.sleep(for: .seconds(5)); if self.borrowFlashGen == fGen { self.borrowFlash = nil } }
                 case .notice(let text):
                     notice(text)
+                    borrowFlashGen &+= 1
                     borrowKey = nil; borrowFlash = nil; borrowedNote = nil
                 case .none:
+                    borrowFlashGen &+= 1
                     borrowKey = nil; borrowFlash = nil; borrowedNote = nil
                 }
                 if natural {
@@ -617,9 +798,17 @@ final class SongPlayer: NSObject, ObservableObject {
                 switch decision {
                 case .next(let j):
                     let skipped = j - at - 1
+                    let targetID = snapshot.indices.contains(j) ? snapshot[j].id : nil
                     errorText = "「\(song.title)」放不了：\(why)，" + (skipped > 0 ? "跳过 \(skipped) 首同样放不了的，" : "") + "放下一首"
                     try? await Task.sleep(for: .seconds(1.5))
-                    if current?.id == song.id { jump(to: j) }
+                    // 1.5s 期间队列可能已被编辑/裁剪：优先按目标 songID 定位实时下标，若该目标已被用户删掉则回退到当前曲目的实时下一首
+                    if current?.id == song.id {
+                        if let targetID, let liveJ = queue.firstIndex(where: { $0.id == targetID }) {
+                            jump(to: liveJ)
+                        } else if let curIdx = queue.firstIndex(where: { $0.id == song.id }), curIdx + 1 < queue.count {
+                            jump(to: curIdx + 1)
+                        }
+                    }
                 case .stop:
                     errorText = "连续 \(failStreak) 首放不了，已停下：\(why)"
                     failStreak = 0
@@ -834,20 +1023,26 @@ final class SongPlayer: NSObject, ObservableObject {
 
     /// 「|」分隔的多句依次轮播，每句 seconds / 句数
     func notice(_ text: String, seconds: Double = 4) {
+        noticeGen &+= 1
+        let gen = noticeGen
         let parts = text.split(separator: "|").map(String.init)
         guard parts.count > 1 else {
             noticeText = text
-            Task { try? await Task.sleep(for: .seconds(seconds)); if noticeText == text { noticeText = nil } }
+            Task { try? await Task.sleep(for: .seconds(seconds)); if self.noticeGen == gen, self.noticeText == text { self.noticeText = nil } }
             return
         }
         let each = max(3, seconds / Double(parts.count))
+        noticeText = parts[0]
         Task {
-            for (i, part) in parts.enumerated() {
-                if i > 0, noticeText != parts[i - 1] { return }   // 被别的提示顶掉了
+            var prev = parts[0]
+            try? await Task.sleep(for: .seconds(each))
+            for part in parts.dropFirst() {
+                guard self.noticeGen == gen, self.noticeText == prev else { return }   // 被别的提示或外部清空顶掉了
                 noticeText = part
+                prev = part
                 try? await Task.sleep(for: .seconds(each))
             }
-            if noticeText == parts.last { noticeText = nil }
+            if self.noticeGen == gen, self.noticeText == prev { noticeText = nil }
         }
     }
 
@@ -1175,9 +1370,25 @@ enum NowPlaying {
         if currentLine(p) != carLine { update(p) }
     }
 
+    /// O(log N) 二分查找当前唱到的非空行（lines 按 start 升序且解析阶段已去空行，消除 10Hz 线性扫描与字符串分配）。
+    static func lineIndex(in lines: [LyricLine], at t: Double) -> Int? {
+        guard !lines.isEmpty else { return nil }
+        let limit = t + 0.15
+        var lo = 0, hi = lines.count
+        while lo < hi {
+            let mid = lo &+ ((hi &- lo) &>> 1)
+            if lines[mid].start <= limit { lo = mid &+ 1 } else { hi = mid }
+        }
+        var idx = lo &- 1
+        while idx >= 0 {
+            if lines[idx].text.contains(where: { !$0.isWhitespace }) { return idx }
+            idx &-= 1
+        }
+        return nil
+    }
+
     private static func currentLine(_ p: SongPlayer) -> Int? {
-        let t = p.currentTime
-        return p.lines.lastIndex { $0.start <= t + 0.15 && !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
+        lineIndex(in: p.lines, at: p.currentTime)
     }
 
     static func update(_ p: SongPlayer) {

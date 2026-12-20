@@ -41,7 +41,6 @@ grep -q 'isIdleTimerDisabled = true' Cores/YinDuo/LanLoginPage.swift || fail "�
 grep -q 'lan.stop()' Cores/YinDuo/LanLoginPage.swift || fail "页面关闭没停服务"
 grep -q '在电脑浏览器里扫码登录' Cores/YinDuo/LanLoginPage.swift || fail "页面标题不对"
 grep -q 'LanLoginEntryRow()' Cores/YinDuo/Aggregate/AggMinePage.swift || fail "聚合「我的」账号区没有入口"
-grep -q 'LanLoginEntryRow()' Cores/YinDuo/PanelTabs.swift || fail "经典「我的」账号区没有入口"
 grep -q 'LanLoginHost()' Cores/YinDuo/YinDuoCoreScene.swift && grep -q 'CoreScene(player: player)' App/YinDuoApp.swift && grep -q 'typealias CoreScene = YinDuoCoreScene' Cores/YinDuo/YinDuoCoreScene.swift || fail "根视图没挂 LanLoginHost（首次自动弹）"
 ok "静态接线"
 

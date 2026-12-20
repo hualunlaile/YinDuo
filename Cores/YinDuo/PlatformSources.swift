@@ -14,12 +14,12 @@ enum PlatformSources {
         if let now = await local(song) { return now }
         if song.provider == "qishui" { return try await QishuiSource.load(song) }
         let lyricTask = Task { await platformLyricBundle(for: song) }
-        async let audio = StreamingAudio.$owner.withValue(StreamingAudio.owner ?? song.id) { try await audio(song) }
+        async let audioPick: StreamPick = StreamingAudio.$owner.withValue(StreamingAudio.owner ?? song.id) { try await Self.audio(song) }
         let t0 = Date()
         let cover = await platformCacheCover(song.coverURL)
         let tc = Date().timeIntervalSince(t0)
         let a: StreamPick
-        do { a = try await audio } catch { lyricTask.cancel(); throw error }
+        do { a = try await audioPick } catch { lyricTask.cancel(); throw error }
         StreamingAudio.note(String(format: "  %@ 封面 %.2fs 音频 %.2fs", song.provider, tc, Date().timeIntervalSince(t0)))
         // 歌词不挡起播：音频好了再给歌词 0.25 秒，没到就先放、到了补上
         let l = await NowSong.lyricSoon(lyricTask)

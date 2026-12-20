@@ -334,11 +334,13 @@ struct StageLayout {
             let n = v.split(separator: ",").compactMap { Double($0) }
             if n.count == 4 { return CGRect(x: n[0], y: n[1], width: n[2], height: n[3]) }
         }
+        #if YD_IOS27_FOLD
         if #available(iOS 27.1, *) {
             return geo.reservedRegions(kind: .occlusion)
                 .filter { $0.isActive && $0.frame.width < 70 && $0.frame.height < 70 && $0.frame.minY < 120 }
                 .map(\.frame).first
         }
+        #endif
         return nil
     }
 
@@ -347,9 +349,11 @@ struct StageLayout {
     }
 
     static func hinge(_ geo: GeometryProxy) -> CGRect? {
+        #if YD_IOS27_FOLD
         if #available(iOS 27.1, *) {
             return geo.reservedRegions(kind: .division).first(where: { $0.isActive })?.frame
         }
+        #endif
         return nil
     }
 }
@@ -360,6 +364,7 @@ struct HingeReader: ViewModifier {
     @Binding var closed: Bool
 
     func body(content: Content) -> some View {
+        #if YD_IOS27_FOLD
         if #available(iOS 27.1, *) {
             content.onHingeChange { _, new in
                 guard let h = new.hinge else { openDegrees = nil; closed = false; return }
@@ -369,5 +374,8 @@ struct HingeReader: ViewModifier {
         } else {
             content
         }
+        #else
+        content
+        #endif
     }
 }

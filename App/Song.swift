@@ -959,9 +959,10 @@ final class SongPlayer: NSObject, ObservableObject {
             queue = Array(queue[...index]) + rest.shuffled()
         } else if was == .shuffle, let order = orderBeforeShuffle, queue.indices.contains(index), index + 1 < queue.count {
             let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
-            let rest = Array(queue[(index + 1)...]).enumerated()
-                .sorted { (rank[$0.element.id] ?? order.count + $0.offset) < (rank[$1.element.id] ?? order.count + $1.offset) }
-                .map(\.element)
+            let base = order.count
+            let tail = Array(queue[(index + 1)...])
+            let indexed = tail.enumerated().map { (song: $0.element, key: rank[$0.element.id] ?? (base + $0.offset)) }
+            let rest = indexed.sorted { $0.key < $1.key }.map(\.song)
             queue = Array(queue[...index]) + rest
         }
         if m != .shuffle { orderBeforeShuffle = nil }
